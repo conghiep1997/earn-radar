@@ -40,6 +40,7 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
     amount, currency = parsed[0]
     paid_in = re.findall(r'paid in ([A-Za-z0-9]+)', text, re.I)
     paid_in += [unit for line in candidates for unit in re.findall(r'\bin ([A-Za-z0-9]+)\b', line, re.I)]
+    paid_in += [unit for line in candidates for unit in re.findall(r'(?:\$|USD)\s*\d[\d,.]*[kKmM]?\s+([A-Z]{2,10})\b', line)]
     if any(re.search(r'winning|/(?:year|yr)|per (?:year|annum)', line, re.I) for line in candidates):
         return amount, currency, 'unknown', False
     uncertain = any(unit.upper() not in {'USD', 'USDC', 'USDT'} for unit in paid_in) or bool(_UNCERTAIN.search(text)) or bool(re.search(r'only the best|in (?:ETH|BTC|tokens)', text, re.I)) or any(
@@ -91,7 +92,7 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     fee_evidence = re.search(r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|costs? \$|(?:must )?(?:purchase|buy) (?:API )?credits|must (?:deposit|purchase|buy|pay)|requires? (?:a )?(?:deposit|payment|paid API|credits)|on-chain (?:fee|cost)|(?:API|transaction|network) fees?)\b', fee_text, re.I)
     if fee_evidence:
         result.upfront_cost = True
-    if re.search(r'\b(?:upfront|application|registration|entry) fees?\b|\bpay\b.{0,35}\bfee\b', fee_text, re.I):
+    if re.search(r'\b(?:upfront|application|registration|entry) (?:fees?|costs?|payments?)\b|\bpay\b.{0,35}\bfee\b', fee_text, re.I):
         result.upfront_cost = True
     payload_url = str(payload.get('html_url') or '').rstrip('/').lower()
     state = str(payload.get('state') or '').lower()

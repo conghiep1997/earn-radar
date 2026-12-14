@@ -31,6 +31,10 @@ def test_mirror_first(tmp_path):
 def test_release_audit_blocks_unsafe_offers(body):
     assert make(body).category != 'action_now'
 
+@pytest.mark.parametrize('body', ['Reward: $10\nEntry cost: $5', 'Reward: $10\nUpfront payment: $5', 'Reward: $10\nRegistration costs 10 USDC.', 'Reward: $10 DOGE'])
+def test_release_audit_cost_and_currency_variants(body):
+    assert make(body).category != 'action_now'
+
 def test_legacy_notified_url_backfilled(tmp_path):
     import sqlite3
     from earn_radar.db import MIGRATIONS
