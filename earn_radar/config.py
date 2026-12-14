@@ -16,8 +16,8 @@ class DatabaseConfig(BaseModel):
 
 class FiltersConfig(BaseModel):
     target_stacks: list[str] = Field(default_factory=lambda: ["python", "nodejs", "sql", "docker"])
-    min_hourly_usd: float = Field(default=5.0, ge=0.0)
-    min_bounty_usd: float = Field(default=50.0, ge=0.0)
+    min_hourly_usd: float = Field(default=5.0, ge=5.0)
+    min_bounty_usd: float = Field(default=5.0, ge=5.0)
 
 
 class GitHubBountySourceConfig(BaseModel):
@@ -40,7 +40,6 @@ class SourcesConfig(BaseModel):
 
 
 class NotifierConfig(BaseModel):
-    min_priority_score: float = Field(default=80.0, ge=0.0, le=100.0)
     telegram_enabled: bool = False
     discord_enabled: bool = False
 

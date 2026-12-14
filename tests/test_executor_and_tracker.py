@@ -1,6 +1,7 @@
 """Unit tests for Phase 3 executor (prep-bounty, draft-proposal) and tracker (log-time, mark-paid, stats)."""
 
 from pathlib import Path
+from datetime import datetime, timezone
 
 from typer.testing import CliRunner
 
@@ -13,7 +14,7 @@ from earn_radar.hunters.base import Opportunity
 runner = CliRunner()
 
 
-def test_prep_bounty_and_draft_proposal(tmp_path: Path) -> None:
+def test_prep_bounty_and_draft_proposal(tmp_path: Path, monkeypatch) -> None:
     opp = Opportunity(
         id=42,
         source="github_bounty",
@@ -25,7 +26,26 @@ def test_prep_bounty_and_draft_proposal(tmp_path: Path) -> None:
         reward_usd=150.0,
         created_at="2026-12-14T00:00:00Z",
     )
+    opp.language = "python"
+    opp.reward_amount = 150
+    opp.currency = "USD"
+    opp.payout_type = "fixed"
+    opp.reward_confirmed = True
+    opp.requires_application = False
+    opp.requires_interview = False
+    opp.upfront_cost = False
+    opp.deliverable = "Fix timeout"
+    opp.acceptance_criteria = "Timeout regression test passes"
+    opp.submission_method = "Pull request"
+    opp.source_state = "open"
+    opp.verified_at = datetime.now(timezone.utc).isoformat()
+    refreshed = []
+    def refresh(item):
+        refreshed.append(item.url)
+        return item
+    monkeypatch.setattr("earn_radar.executor.bounty_prep.refresh_github_opportunity", refresh)
     plan_path = prep_bounty(opp, workspaces_dir=tmp_path, clone=False)
+    assert refreshed == [opp.url]
     assert plan_path.exists()
     content = plan_path.read_text(encoding="utf-8")
     assert "ACTION PLAN" in content

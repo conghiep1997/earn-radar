@@ -1,13 +1,32 @@
 """Unit tests for Typer CLI commands (scan & list)."""
 
 from pathlib import Path
+from datetime import datetime, timezone
+import json
 
+import httpx
 from typer.testing import CliRunner
 
 from earn_radar.cli import app
+from earn_radar.db import Database
 from earn_radar.hunters.base import Opportunity
 
 runner = CliRunner()
+
+
+def actionable(opp: Opportunity) -> Opportunity:
+    opp.raw_json = json.dumps({
+        "state": "open",
+        "body": f"Bounty: ${opp.reward_usd}\nDeliverable: Fix Python bug\nAcceptance: Tests pass and maintainer accepts\nSubmission: Submit pull request\nNo application required. No interview. No upfront costs.",
+    })
+    opp.verified_at = datetime.now(timezone.utc).isoformat()
+    return opp
+
+
+def mock_refresh(opp: Opportunity) -> Opportunity:
+    opp.source_state = "open"
+    opp.verified_at = datetime.now(timezone.utc).isoformat()
+    return opp
 
 
 def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
@@ -33,9 +52,13 @@ def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
         url="https://remoteok.com/1",
         repo_or_company="AutoCo",
         hourly_usd=25.0,
+        raw_json=json.dumps({"description": "Apply now, interview required"}),
         created_at="2026-12-14T00:00:00Z",
     )
 
+    mock_bounty.title = "[bug] Fix Python Typer CLI"
+    actionable(mock_bounty)
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
     monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: [mock_bounty])
     monkeypatch.setattr("earn_radar.cli.RemoteJobHunter.fetch", lambda self: [mock_job])
 
@@ -51,9 +74,232 @@ def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
         app, ["list", "--kind", "bounty", "--limit", "5", "--config", str(cfg_file), "--db", str(db_file)]
     )
     assert res_list.exit_code == 0
-    assert "Fix Typer CLI" in res_list.output
+    assert "Typer CLI" in res_list.output
+    assert "Automation Engineer" not in res_list.output
+    hidden = runner.invoke(app, ["list", "--show-hidden", "--config", str(cfg_file), "--db", str(db_file)])
+    assert hidden.exit_code == 0, hidden.output
+    assert "Automation" in hidden.output
 
 
 def test_cli_missing_explicit_config_exits_nonzero(tmp_path: Path) -> None:
     res = runner.invoke(app, ["scan", "--config", str(tmp_path / "missing.yaml")])
     assert res.exit_code == 1
+
+
+def test_cli_status_command_updates_and_validates(tmp_path: Path) -> None:
+    db_file = tmp_path / "status_cli.db"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("database:\n  path: status_cli.db\n", encoding="utf-8")
+
+    db = Database(db_file)
+    db.migrate()
+    db.upsert_opportunities([
+        Opportunity(
+            source="github_bounty",
+            external_id="s-1",
+            kind="bounty",
+            title="Implement status CLI",
+            url="https://github.com/org/repo/issues/10",
+            reward_usd=100.0,
+            created_at="2026-12-14T00:00:00Z",
+        )
+    ])
+
+    for status in ("shortlisted", "in_progress", "submitted", "won", "lost", "new"):
+        res = runner.invoke(
+            app,
+            ["status", "1", status, "--config", str(cfg_file), "--db", str(db_file)],
+        )
+        assert res.exit_code == 0, res.output
+        assert status in res.output
+        opp = db.get_opportunity(1)
+        assert opp is not None
+        assert opp.status == status
+
+    res_missing = runner.invoke(
+        app,
+        ["status", "999", "shortlisted", "--config", str(cfg_file), "--db", str(db_file)],
+    )
+    assert res_missing.exit_code == 1
+    assert "not found" in res_missing.output.lower()
+
+    res_invalid = runner.invoke(
+        app,
+        ["status", "1", "archived", "--config", str(cfg_file), "--db", str(db_file)],
+    )
+    assert res_invalid.exit_code != 0
+
+
+def test_cli_scan_does_not_renotify_on_repeat_runs(tmp_path: Path, monkeypatch) -> None:
+    db_file = tmp_path / "dedup_cli.db"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "database:\n"
+        f"  path: {db_file.as_posix()}\n"
+        "sources:\n"
+        "  remote_job:\n"
+        "    enabled: false\n"
+        "notifier:\n"
+        "  telegram_enabled: true\n"
+        "  discord_enabled: false\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+
+    sent_texts: list[str] = []
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_texts.append(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(
+        "earn_radar.notifier.dispatcher.httpx.Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+    high_bounty = Opportunity(
+        source="github_bounty",
+        external_id="b-high",
+        kind="bounty",
+        title="Python FastAPI Docker bounty",
+        url="https://github.com/org/repo/issues/1",
+        repo_or_company="org/repo",
+        language="python",
+        reward_usd=200.0,
+        created_at="2026-12-14T00:00:00Z",
+    )
+    low_bounty = Opportunity(
+        source="github_bounty",
+        external_id="b-low",
+        kind="bounty",
+        title="Tiny $10 typo fix",
+        url="https://github.com/org/repo/issues/2",
+        repo_or_company="org/repo",
+        reward_usd=10.0,
+        created_at="2026-12-14T00:00:00Z",
+    )
+
+    current_opps = [actionable(high_bounty), low_bounty]
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
+    monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: list(current_opps))
+
+    # Run 1: only the bounty with complete evidence qualifies.
+    res1 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
+    assert res1.exit_code == 0, res1.output
+    assert "Inserted: 2 | Updated: 0 | Alerts: 1" in res1.output
+    assert len(sent_texts) == 1
+    assert "Python FastAPI Docker bounty" in sent_texts[0]
+
+    # Run 2 (2 minutes later): same opportunities fetched; must NOT re-notify.
+    res2 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
+    assert res2.exit_code == 0, res2.output
+    assert "Inserted: 0 | Updated: 2 | Alerts: 0" in res2.output
+    assert len(sent_texts) == 1
+
+    # Run 3: a brand new qualifying opportunity arrives; only the new one is notified.
+    new_bounty = Opportunity(
+        source="github_bounty",
+        external_id="b-new",
+        kind="bounty",
+        title="New Python SQL bounty",
+        url="https://github.com/org/repo/issues/3",
+        repo_or_company="org/repo",
+        language="python",
+        reward_usd=250.0,
+        created_at="2026-12-14T00:02:00Z",
+    )
+    current_opps.append(actionable(new_bounty))
+    res3 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
+    assert res3.exit_code == 0, res3.output
+    assert "Inserted: 1 | Updated: 2 | Alerts: 1" in res3.output
+    assert len(sent_texts) == 2
+    assert "New Python SQL bounty" in sent_texts[1]
+
+
+def test_cli_scan_retries_failed_notification_without_duplicate_for_succeeded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_file = tmp_path / "retry_cli.db"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "database:\n"
+        f"  path: {db_file.as_posix()}\n"
+        "sources:\n"
+        "  remote_job:\n"
+        "    enabled: false\n"
+        "notifier:\n"
+        "  telegram_enabled: true\n"
+        "  discord_enabled: false\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setattr("earn_radar.notifier.dispatcher.time.sleep", lambda _: None)
+
+    sent_titles: list[str] = []
+    fail_second = True
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        if fail_second and "Second Python bounty" in body:
+            return httpx.Response(500, json={"ok": False})
+        sent_titles.append(body)
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(
+        "earn_radar.notifier.dispatcher.httpx.Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+    opp1 = Opportunity(
+        source="github_bounty",
+        external_id="r-1",
+        kind="bounty",
+        title="First Python bounty",
+        url="https://github.com/org/repo/issues/11",
+        repo_or_company="org/repo",
+        language="python",
+        reward_usd=300.0,
+        created_at="2026-12-14T00:00:00Z",
+    )
+    opp2 = Opportunity(
+        source="github_bounty",
+        external_id="r-2",
+        kind="bounty",
+        title="Second Python bounty",
+        url="https://github.com/org/repo/issues/12",
+        repo_or_company="org/repo",
+        language="python",
+        reward_usd=200.0,
+        created_at="2026-12-14T00:00:00Z",
+    )
+    actionable(opp1)
+    actionable(opp2)
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
+    monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: [opp1, opp2])
+
+    # Run 1: opp1 succeeds, opp2 fails -> only opp1 marked notified.
+    res1 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
+    assert res1.exit_code == 0, res1.output
+    assert "Alerts: 1" in res1.output
+    assert len(sent_titles) == 1
+    assert "First Python bounty" in sent_titles[0]
+
+    # Run 2: Telegram recovers -> opp2 is retried and sent; opp1 is NOT re-sent.
+    fail_second = False
+    res2 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
+    assert res2.exit_code == 0, res2.output
+    assert "Alerts: 1" in res2.output
+    assert len(sent_titles) == 2
+    assert "Second Python bounty" in sent_titles[1]
+
+    # Run 3: both notified -> 0 alerts.
+    res3 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
+    assert res3.exit_code == 0, res3.output
+    assert "Alerts: 0" in res3.output
+    assert len(sent_titles) == 2

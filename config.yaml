@@ -13,7 +13,7 @@ filters:
     - fastapi
     - typescript
   min_hourly_usd: 5.0
-  min_bounty_usd: 50.0
+  min_bounty_usd: 5.0
 
 sources:
   github_bounty:
@@ -24,7 +24,7 @@ sources:
       - reward
     per_page: 20
   remote_job:
-    enabled: true
+    enabled: false
     providers:
       - remoteok
       - remotive
@@ -33,6 +33,5 @@ sources:
     limit_per_provider: 20
 
 notifier:
-  min_priority_score: 80.0
-  telegram_enabled: false
+  telegram_enabled: true
   discord_enabled: false

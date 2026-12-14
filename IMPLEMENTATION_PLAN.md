@@ -1,3 +1,5 @@
+> Historical implementation outline. Current qualification behavior and acceptance criteria are defined in JOB_QUALIFICATION_PLAN.md and README.md; the scoring design below is superseded.
+
 # `earn-radar` — Implementation Plan
 
 ## 1. Architecture & Directory Structure
