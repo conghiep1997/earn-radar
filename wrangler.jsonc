@@ -1,0 +1,8 @@
+{
+  "name": "earn-radar",
+  "compatibility_date": "2026-12-14",
+  "assets": {
+    "directory": "./portfolio"
+  },
+  "previews": {}
+}
