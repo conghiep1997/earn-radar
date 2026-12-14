@@ -86,7 +86,8 @@ class Notifier:
                         else:
                             self.errors.append(f"Discord HTTP {resp.status_code}")
                     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
-                        self.errors.append(f"Discord error: {exc}")
+                        safe_err = str(exc).replace(discord_url, "***")
+                        self.errors.append(f"Discord error: {safe_err}")
         finally:
             if self._external_client is None:
                 client.close()
