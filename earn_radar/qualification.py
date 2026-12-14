@@ -11,7 +11,13 @@ from earn_radar.hunters.base import Opportunity
 
 _MONEY = re.compile(r"(?:(?P<prefix>\$|USD)\s*(?P<a>\d+(?:,\d{3})*(?:\.\d+)?)(?P<scale>[kKmM])?|(?P<b>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<suffix>USDC|USDT|USD|sats?|points?|[A-Z][A-Z0-9]{1,9})\b|(?P<c>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<dollar>\$))", re.I)
 _CONTEXT = re.compile(r"\b(?:reward|bounty|fixed[ -]price|payment|payout|pay|rate)\b", re.I)
-_UNCERTAIN = re.compile(r"\b(?:prize[ -]pool|hackathon|first place|contest|competition|leaderboard|lottery|up to|winners?|top \d+|not guaranteed|may receive|at our discretion|not (?:a |an )?(?:reward|bounty)|no guaranteed)\b", re.I)
+_UNCERTAIN = re.compile(r"\b(?:prize[ -]pool|hackathon|first place|contest|competition|leaderboard|lottery|up to|winners?|top \d+|not guaranteed|no payment (?:is )?guaranteed|may receive|at our discretion|not (?:a |an )?(?:reward|bounty)|no guaranteed)\b", re.I)
+_NO_UPFRONT_RE = re.compile(
+    r'\b(?:no upfront (?:costs?|fees?|payments?)|no (?:costs?|fees?|deposit|entry fee)|free to (?:participate|submit)|'
+    r'(?:(?:will\s+)?never|will not|won\'t)\s+ask\s+(?:you\s+)?(?:to\s+pay|for)\s+(?:any\s+)?'
+    r'(?:upfront\s+)?(?:costs?|fees?|payments?|deposits?))\b',
+    re.I,
+)
 
 
 def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
@@ -76,13 +82,54 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    body = str(payload.get('body') or payload.get('description') or payload.get('text') or '')
+    body = str(payload.get('body') or payload.get('description') or payload.get('text') or payload.get('comment_text') or '')
+    if opp.kind == 'job':
+        from bs4 import BeautifulSoup
+
+        # Use the same HTML normalization as the feed hunters, including entities
+        # and inline tags that split the low end of a pay range.
+        body = BeautifulSoup(body, 'html.parser').get_text(' ', strip=True)
     text = f'{opp.title}\n{body}'
     amount, currency, payout, confirmed = parse_reward(text)
     result.reward_amount, result.currency = amount, currency
     result.payout_type, result.reward_confirmed = payout, confirmed
     result.reward_usd = amount if confirmed and payout == 'fixed' and currency in {'USD', 'USDC', 'USDT'} else None
     result.hourly_usd = amount if confirmed and payout == 'hourly' else None
+    if result.kind == 'job':
+        # Job feeds often publish pay in a separate structured field. Re-read
+        # that source evidence here so normalization does not erase the rate
+        # already found by the hunter, and prefer the low end of a stated range.
+        from earn_radar.hunters.remote_job_hunter import parse_hourly_usd, unsafe_hourly_terms
+
+        salary_fields = [
+            str(payload.get(key) or '').strip()
+            for key in ('salary', 'salary_range', 'hourly_rate', 'compensation')
+            if payload.get(key)
+        ]
+        hourly_text = ' '.join(salary_fields) if salary_fields else body
+        hourly_amount = parse_hourly_usd(hourly_text)
+        pay_context = f'{text}\n{hourly_text}'
+        unsafe_pay = bool(_UNCERTAIN.search(pay_context) or unsafe_hourly_terms(pay_context))
+        if not salary_fields and not re.search(r'\b(?:pay|paying|rate|salary|compensation|earn|hiring)\b', body, re.I):
+            hourly_amount = None
+        if unsafe_pay:
+            hourly_amount = None
+        if hourly_amount is not None:
+            result.reward_amount = hourly_amount
+            result.currency = 'USD'
+            result.payout_type = 'hourly'
+            result.reward_confirmed = True
+            result.reward_usd = None
+            result.hourly_usd = hourly_amount
+        else:
+            # An annual or otherwise non-hourly structured salary is stronger
+            # evidence than a stray hourly-looking example in the description.
+            result.reward_amount = None
+            result.currency = ''
+            result.payout_type = 'unknown'
+            result.reward_confirmed = False
+            result.reward_usd = None
+            result.hourly_usd = None
     result.token_network = _field(body, r'token network|asset platform|network')
     result.token_contract = _field(body, r'token contract|contract address|contract')
     networks = re.findall(r'^\s*(?:[-*]\s*)?(?:\*\*)?(?:token network|asset platform|network)(?:\*\*)?\s*:\s*(.+)$', body, re.I | re.M)
@@ -112,11 +159,31 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
         result.requires_application = True
     if re.search(r'\binterviews?\b', positive_text, re.I):
         result.requires_interview = True
-    no_fee = re.search(r'\b(?:no (?:upfront (?:costs?|fees?|payment)|fees?|deposit|entry fee)|free to (?:participate|submit))\b', text, re.I)
+    no_fee = _NO_UPFRONT_RE.search(text)
     result.upfront_cost = False if no_fee else None
-    fee_text = re.sub(r'\bno (?:upfront (?:costs?|fees?|payment)|fees?|deposit|entry fee)\b', '', text, flags=re.I)
-    fee_evidence = re.search(r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|costs? \$|(?:must )?(?:purchase|buy) (?:API )?credits|must (?:deposit|purchase|buy|pay)|requires? (?:a )?(?:deposit|payment|paid API|credits)|on-chain (?:fee|cost)|(?:API|transaction|network) fees?)\b', fee_text, re.I)
+    fee_text = _NO_UPFRONT_RE.sub('', text)
+    fee_evidence = re.search(
+        r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|costs? \$|'
+        r'(?:must )?(?:purchase|buy) (?:API )?credits|must (?:deposit|purchase|buy|pay)|'
+        r'requires? (?:a )?(?:deposit|payment|paid API|credits)|'
+        r'(?:may|might|could|can|will|must)\s+(?:also\s+)?require\s+(?:a )?(?:payment|fee|deposit|paid access|subscription|credits)|'
+        r'on-chain (?:fee|cost))\b',
+        fee_text,
+        re.I,
+    )
     if fee_evidence:
+        result.upfront_cost = True
+    fee_names = r'(?:API|transaction|network) fees?'
+    if re.search(rf'\b{fee_names}\b', fee_text, re.I) and result.upfront_cost is not True:
+        # Bounty participants can incur these costs to submit or collect pay.
+        # Keep ambiguous mentions blocked rather than letting fee boilerplate win.
+        result.upfront_cost = True if result.kind == 'bounty' else None
+    if re.search(
+        rf'\b(?:you|applicants?|participants?|workers?|contributors?|builders?)\b[^.\n]{{0,80}}'
+        rf'\b(?:pay|cover|fund|responsible for|bear)\b[^.\n]{{0,40}}\b{fee_names}\b|'
+        rf'\b{fee_names}\b[^.\n]{{0,60}}\b(?:paid|covered|funded|borne) by (?:you|the (?:worker|participant|applicant))\b',
+        fee_text, re.I,
+    ):
         result.upfront_cost = True
     if re.search(r'\bgas (?:is )?required|\bpay (?:for )?gas|\bmust fund\b', fee_text, re.I):
         result.upfront_cost = True
@@ -156,6 +223,10 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
     if (opp.kind == 'job' and (opp.requires_application is not False or opp.requires_interview is not False)) or opp.requires_application is True or opp.requires_interview is True:
         result.category = 'hidden_application'
         result.classification_reasons = ['Recruitment/application/interview workflow']
+        if opp.upfront_cost is True:
+            result.classification_reasons.append('Upfront cost or paid access mentioned')
+        elif opp.upfront_cost is None:
+            result.classification_reasons.append('Upfront cost unknown')
         return result
     if opp.duplicate_of:
         reasons.append('Duplicate canonical issue')

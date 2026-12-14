@@ -15,26 +15,69 @@ from earn_radar.hunters.base import BaseHunter, Opportunity
 logger = logging.getLogger(__name__)
 
 _HOURLY_RE = re.compile(
-    r"(?:\$\s?(\d+(?:\.\d{1,2})?)|(?:USD|usd)\s?(\d+(?:\.\d{1,2})?))\s*(?:/\s*hr|/h\b|/hour|per hour|an hour)",
+    r"(?:\$\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?)|(?:USD|usd)\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?))\s*(?:/\s*hr|/h\b|/hour|per hour|an hour)",
+    re.I,
+)
+_HOURLY_RANGE_RE = re.compile(
+    r"(?<![\w.,])(?P<unit>USD\s*|\$\s*)?(?P<low>\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?P<low_suffix>USD\s*)?(?:-|\u2013|\u2014|to)\s*"
+    r"(?P<upper_unit>USD\s*|\$\s*)?(?P<high>\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?P<suffix>USD\s*)?(?:/\s*hr\b|/h\b|/hour\b|per hour\b|an hour\b)",
     re.I,
 )
 
 
+def unsafe_hourly_terms(text: str) -> bool:
+    """Check identity and certainty across all published compensation evidence."""
+    # Preserve explicit currency identity even for tickers outside the known
+    # asset list: a prefixed DOGE/CHF dollar amount is not an implicit USD rate.
+    currency_labels = re.findall(r'\b([A-Z]{2,10})\s+\$\s*\d', text)
+    if any(label not in {'USD', 'PAY', 'RATE', 'SALARY'} for label in currency_labels):
+        return True
+    # Reject uncertain compensation and foreign currencies before extracting a
+    # dollar substring (e.g. CAD $10 must never become USD 10).
+    if re.search(
+        r'\b(?:up to|approx(?:imately)?|estimated?|equivalent|contest|competition|prize[ -]pool|'
+        r'winners?|winning|only the best|only top|not guaranteed|no guaranteed|no payment (?:is )?guaranteed|'
+        r'may receive|at our discretion|'
+        r'AUD|CAD|EUR|GBP|NZD|HKD|SGD|INR|JPY|CNY|CHF|RUB|VND|USDC|USDT)\b|[€£¥]|'
+        r'\b(?:paid|payment|payout) in\s+(?!USD\b)\w+|'
+        r'\bin\s+(?:ETH|BTC|SOL|BNB|XRP|TRX|DOGE|ADA|LINK|LTC|tokens|points|sats?)\b|'
+        r'(?:^|[:\n])\s*-\s*(?:\$|USD)|(?<!\d)\.\d|\d[eE][+-]?\d', text, re.I
+    ):
+        return True
+    return False
+
+
 def parse_hourly_usd(text: str) -> float | None:
-    """Extract positive hourly USD rate if explicitly mentioned."""
-    if not text:
+    """Extract an explicit hourly USD rate, using the floor of stated ranges."""
+    text = BeautifulSoup(text, 'html.parser').get_text(' ', strip=True).replace('\u2212', '-')
+    if not text or unsafe_hourly_terms(text):
         return None
+    if re.search(r'\b(?:spend|spending|expenses?|cloud credits)\b|\bfor\s+(?:hosting|servers?|cloud|API|credits)\b', text, re.I):
+        return None
+    ranges = list(_HOURLY_RANGE_RE.finditer(text))
+    values = []
+    if ranges:
+        for match in ranges:
+            if not any(match.group(name) for name in ('unit', 'low_suffix', 'upper_unit', 'suffix')):
+                return None
+            low, high = (float(match.group(name).replace(',', '')) for name in ('low', 'high'))
+            if low <= 0 or high < low:
+                return None
+            values.append(low)
+        text = _HOURLY_RANGE_RE.sub('', text)
     for m in _HOURLY_RE.finditer(text):
-        raw = m.group(1) or m.group(2)
+        raw = (m.group(1) or m.group(2) or "").replace(",", "")
         if not raw:
             continue
         try:
             val = float(raw)
             if val > 0:
-                return val
+                values.append(val)
+            else:
+                return None
         except ValueError:
             continue
-    return None
+    return values[0] if values and len(set(values)) == 1 else None
 
 
 def _clean_html(raw: str) -> str:
@@ -186,7 +229,7 @@ class RemoteJobHunter(BaseHunter):
                     repo_or_company=str(row.get("company_name") or ""),
                     language=lang,
                     reward_usd=None,
-                    hourly_usd=parse_hourly_usd(f"{salary_text} {desc}"),
+                    hourly_usd=parse_hourly_usd(salary_text or desc),
                     competition_count=0,
                     created_at=str(row.get("publication_date") or ""),
                     raw_json=json.dumps(row, ensure_ascii=False),
@@ -233,7 +276,14 @@ class RemoteJobHunter(BaseHunter):
                     competition_count=0,
                     created_at=pub_date,
                     raw_json=json.dumps(
-                        {"title": title, "company": company, "link": link, "guid": guid, "pubDate": pub_date},
+                        {
+                            "title": title,
+                            "company": company,
+                            "link": link,
+                            "guid": guid,
+                            "pubDate": pub_date,
+                            "description": desc,
+                        },
                         ensure_ascii=False,
                     ),
                 )
