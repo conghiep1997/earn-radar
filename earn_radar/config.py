@@ -1,0 +1,84 @@
+"""Configuration loader for earn-radar."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class DatabaseConfig(BaseModel):
+    path: str = "earn_radar.db"
+
+
+class FiltersConfig(BaseModel):
+    target_stacks: list[str] = Field(default_factory=lambda: ["python", "nodejs", "sql", "docker"])
+    min_hourly_usd: float = Field(default=5.0, ge=0.0)
+    min_bounty_usd: float = Field(default=50.0, ge=0.0)
+
+
+class GitHubBountySourceConfig(BaseModel):
+    enabled: bool = True
+    labels: list[str] = Field(default_factory=lambda: ["bounty", "paid", "reward"])
+    per_page: int = Field(default=20, ge=1, le=100)
+
+
+class RemoteJobSourceConfig(BaseModel):
+    enabled: bool = True
+    providers: list[str] = Field(
+        default_factory=lambda: ["remoteok", "remotive", "weworkremotely", "hn_hiring"]
+    )
+    limit_per_provider: int = Field(default=20, ge=1, le=100)
+
+
+class SourcesConfig(BaseModel):
+    github_bounty: GitHubBountySourceConfig = Field(default_factory=GitHubBountySourceConfig)
+    remote_job: RemoteJobSourceConfig = Field(default_factory=RemoteJobSourceConfig)
+
+
+class NotifierConfig(BaseModel):
+    min_priority_score: float = Field(default=80.0, ge=0.0, le=100.0)
+    telegram_enabled: bool = False
+    discord_enabled: bool = False
+
+
+class AppConfig(BaseModel):
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    filters: FiltersConfig = Field(default_factory=FiltersConfig)
+    sources: SourcesConfig = Field(default_factory=SourcesConfig)
+    notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+
+
+def load_dotenv_file(env_path: str | Path = ".env") -> None:
+    """Load key=value pairs from .env into os.environ if not already set."""
+    path = Path(env_path)
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def load_config(path: str | Path = "config.yaml", *, require_exists: bool = False) -> AppConfig:
+    """Load YAML configuration, falling back to defaults if file does not exist."""
+    load_dotenv_file()
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        if require_exists:
+            raise FileNotFoundError(f"Config file not found: {cfg_path}")
+        return AppConfig()
+    raw: Any = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if raw is None:
+        return AppConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file must be a YAML mapping: {cfg_path}")
+    return AppConfig.model_validate(raw)

@@ -1,0 +1,39 @@
+"""Base hunter interface and normalized Opportunity schema."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class Opportunity(BaseModel):
+    """Normalized opportunity record across all bounty and job sources."""
+
+    id: int | None = None
+    source: str = Field(min_length=1)
+    external_id: str = Field(min_length=1)
+    kind: Literal["bounty", "job"]
+    title: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+    repo_or_company: str = ""
+    language: str = ""
+    reward_usd: float | None = Field(default=None, ge=0.0)
+    hourly_usd: float | None = Field(default=None, ge=0.0)
+    competition_count: int = Field(default=0, ge=0)
+    created_at: str
+    raw_json: str = "{}"
+    status: Literal["new", "shortlisted", "in_progress", "submitted", "won", "lost"] = "new"
+    priority_score: float = Field(default=0.0, ge=0.0, le=100.0)
+
+
+class BaseHunter(ABC):
+    """Abstract base class for all opportunity hunters."""
+
+    source_name: str = "base"
+
+    @abstractmethod
+    def fetch(self) -> list[Opportunity]:
+        """Fetch and normalize opportunities from the source."""
+        raise NotImplementedError

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Backend & Automation Engineer — Portfolio</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container { max-width: 960px; margin: 0 auto; padding: 2.5rem 1.25rem; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.5rem;
+      padding-bottom: 2.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .hero-text h1 { font-size: 2rem; font-weight: 700; letter-spacing: -0.02em; }
+    .hero-text p { color: var(--muted); margin-top: 0.4rem; max-width: 560px; }
+    .avatar {
+      width: 96px; height: 96px; border-radius: 50%;
+      background: var(--surface); border: 2px solid var(--accent);
+      display: flex; align-items: center; justify-content: center;
+      color: var(--muted); font-size: 0.75rem; text-align: center;
+      overflow: hidden;
+    }
+    .avatar img { width: 100%; height: 100%; object-fit: cover; }
+    section { margin-top: 2.5rem; }
+    h2 { font-size: 1.25rem; margin-bottom: 1rem; color: #f9fafb; }
+    .tags { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+    .tag {
+      background: var(--accent-soft); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      padding: 0.25rem 0.7rem; border-radius: 999px; font-size: 0.85rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1.25rem;
+    }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 1.25rem;
+      display: flex; flex-direction: column; gap: 0.75rem;
+    }
+    .card-img {
+      height: 150px; border-radius: 8px; background: #0f1522;
+      border: 1px dashed var(--border);
+      display: flex; align-items: center; justify-content: center;
+      color: var(--muted); font-size: 0.8rem; overflow: hidden;
+    }
+    .card-img img { width: 100%; height: 100%; object-fit: cover; }
+    .card h3 { font-size: 1.05rem; }
+    .card p { color: var(--muted); font-size: 0.9rem; flex: 1; }
+    .card a { color: var(--accent); text-decoration: none; font-size: 0.9rem; font-weight: 500; }
+    .card a:hover { text-decoration: underline; }
+    footer {
+      margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--border);
+      color: var(--muted); font-size: 0.85rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 1rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="hero-text">
+        <h1>Cong Hiep Nguyen — Backend &amp; Automation Engineer</h1>
+        <p>Building reliable APIs, data pipelines, and workflow automations with Python, FastAPI, Node.js, SQL, Docker, and n8n.</p>
+      </div>
+      <div class="avatar">
+        <img src="assets/avatar.jpg" alt="Cong Hiep Nguyen" />
+      </div>
+    </header>
+
+    <section>
+      <h2>Core Stack</h2>
+      <div class="tags">
+        <span class="tag">Python</span>
+        <span class="tag">FastAPI</span>
+        <span class="tag">Node.js</span>
+        <span class="tag">PHP</span>
+        <span class="tag">SQL / SQLite / Postgres</span>
+        <span class="tag">Docker</span>
+        <span class="tag">n8n</span>
+        <span class="tag">CLI &amp; Scraping</span>
+      </div>
+    </section>
+
+    <section>
+      <h2>Featured Projects</h2>
+      <div class="grid">
+        <article class="card">
+          <div class="card-img"><!-- <img src="assets/earn-radar.png" alt="earn-radar" /> -->Screenshot: earn-radar</div>
+          <h3>earn-radar CLI</h3>
+          <p>Automated bounty &amp; remote job hunter with SQLite idempotency, 0–100 priority scoring, Telegram/Discord alerts, and earnings analytics.</p>
+          <a href="https://github.com/conghiep1997/earn-radar" target="_blank" rel="noopener">View Repository →</a>
+        </article>
+
+        <article class="card">
+          <div class="card-img"><!-- <img src="assets/dev-tool-platform.png" alt="dev-tool-platform" /> -->Screenshot: dev-tool-platform</div>
+          <h3>dev-tool-platform</h3>
+          <p>Full-stack developer platform with FastAPI backend (`platform-api`) and web dashboard (`platform-web`) for version management, capital-flow tracking, and scheduled jobs.</p>
+          <a href="https://github.com/conghiep1997/dev-tool-platform" target="_blank" rel="noopener">View Repository →</a>
+        </article>
+
+        <article class="card">
+          <div class="card-img"><!-- <img src="assets/autoledger.png" alt="AutoLedger" /> -->Screenshot: AutoLedger</div>
+          <h3>AutoLedger</h3>
+          <p>Automated ledger &amp; financial workflow application streamlining transaction tracking, categorization, and reporting.</p>
+          <a href="https://github.com/conghiep1997/AutoLedger" target="_blank" rel="noopener">View Repository →</a>
+        </article>
+      </div>
+    </section>
+
+    <footer id="contact">
+      <span>Available for Remote / Freelance &amp; Open-Source Bounties</span>
+      <span>Contact: <a href="mailto:conghiep1810@gmail.com" style="color: var(--accent); text-decoration: none;">conghiep1810@gmail.com</a> · GitHub: <a href="https://github.com/conghiep1997" target="_blank" rel="noopener" style="color: var(--accent); text-decoration: none;">@conghiep1997</a></span>
+    </footer>
+  </div>
+</body>
+</html>

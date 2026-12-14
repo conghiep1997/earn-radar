@@ -1,0 +1,38 @@
+database:
+  path: "earn_radar.db"
+
+filters:
+  target_stacks:
+    - python
+    - nodejs
+    - php
+    - sql
+    - docker
+    - automation
+    - n8n
+    - fastapi
+    - typescript
+  min_hourly_usd: 5.0
+  min_bounty_usd: 50.0
+
+sources:
+  github_bounty:
+    enabled: true
+    labels:
+      - bounty
+      - paid
+      - reward
+    per_page: 20
+  remote_job:
+    enabled: true
+    providers:
+      - remoteok
+      - remotive
+      - weworkremotely
+      - hn_hiring
+    limit_per_provider: 20
+
+notifier:
+  min_priority_score: 80.0
+  telegram_enabled: false
+  discord_enabled: false

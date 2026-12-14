@@ -1,0 +1,14 @@
+name: "Cong Hiep Nguyen"
+email: "conghiep1810@gmail.com"
+headline: "Backend & Automation Engineer (Python, FastAPI, Node.js, SQL, Docker)"
+skills:
+  - Python
+  - FastAPI
+  - Node.js
+  - SQL
+  - Docker
+  - n8n
+portfolio:
+  - "https://github.com/conghiep1997/earn-radar"
+  - "https://github.com/conghiep1997"
+hourly_rate_usd: 25

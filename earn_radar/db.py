@@ -1,0 +1,266 @@
+"""SQLite storage, migrations, and idempotent Opportunity repository."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Iterable, Iterator
+
+from earn_radar.hunters.base import Opportunity
+
+MIGRATIONS: list[tuple[int, str, list[str]]] = [
+    (
+        1,
+        "create_opportunities_table",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS opportunities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('bounty', 'job')),
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                repo_or_company TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT '',
+                reward_usd REAL,
+                hourly_usd REAL,
+                competition_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+                raw_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'new'
+                    CHECK (status IN ('new', 'shortlisted', 'in_progress', 'submitted', 'won', 'lost')),
+                priority_score REAL NOT NULL DEFAULT 0.0,
+                UNIQUE (source, external_id)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_opportunities_kind_score
+                ON opportunities (kind, priority_score DESC, created_at DESC)
+            """,
+        ],
+    ),
+    (
+        2,
+        "create_work_logs_table",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS work_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+                hours_spent REAL NOT NULL DEFAULT 0.0,
+                earned_usd REAL NOT NULL DEFAULT 0.0,
+                notes TEXT NOT NULL DEFAULT '',
+                logged_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """,
+        ],
+    ),
+]
+
+
+class Database:
+    """SQLite database wrapper with migration support and idempotent upserts."""
+
+    def __init__(self, db_path: str | Path = "earn_radar.db") -> None:
+        self.db_path = str(db_path)
+
+    def connect(self) -> sqlite3.Connection:
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        """Context manager that commits/rolls back AND closes the connection."""
+        with closing(self.connect()) as conn:
+            with conn:
+                yield conn
+
+    def migrate(self) -> None:
+        with self.session() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+                """
+            )
+            applied = {
+                row["version"]
+                for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            for version, name, statements in MIGRATIONS:
+                if version in applied:
+                    continue
+                for stmt in statements:
+                    conn.execute(stmt)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+                    (version, name),
+                )
+
+    def upsert_opportunities(self, items: Iterable[Opportunity]) -> tuple[int, int]:
+        """Insert or update opportunities idempotently.
+
+        Returns (inserted_count, updated_count).
+        """
+        inserted = 0
+        updated = 0
+        with self.session() as conn:
+            for item in items:
+                existing = conn.execute(
+                    "SELECT id FROM opportunities WHERE source = ? AND external_id = ?",
+                    (item.source, item.external_id),
+                ).fetchone()
+
+                conn.execute(
+                    """
+                    INSERT INTO opportunities (
+                        source, external_id, kind, title, url, repo_or_company,
+                        language, reward_usd, hourly_usd, competition_count,
+                        created_at, raw_json, status, priority_score
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source, external_id) DO UPDATE SET
+                        title = excluded.title,
+                        url = excluded.url,
+                        repo_or_company = excluded.repo_or_company,
+                        language = excluded.language,
+                        reward_usd = excluded.reward_usd,
+                        hourly_usd = excluded.hourly_usd,
+                        competition_count = excluded.competition_count,
+                        raw_json = excluded.raw_json,
+                        priority_score = excluded.priority_score,
+                        fetched_at = datetime('now')
+                    """,
+                    (
+                        item.source,
+                        item.external_id,
+                        item.kind,
+                        item.title,
+                        item.url,
+                        item.repo_or_company,
+                        item.language,
+                        item.reward_usd,
+                        item.hourly_usd,
+                        item.competition_count,
+                        item.created_at,
+                        item.raw_json,
+                        item.status,
+                        item.priority_score,
+                    ),
+                )
+                if existing is None:
+                    inserted += 1
+                else:
+                    updated += 1
+        return inserted, updated
+
+    def list_opportunities(
+        self,
+        kind: str | None = None,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> list[Opportunity]:
+        query = "SELECT * FROM opportunities WHERE 1=1"
+        params: list[object] = []
+        if kind:
+            query += " AND kind = ?"
+            params.append(kind)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY priority_score DESC, created_at DESC LIMIT ?"
+        params.append(limit)
+
+        with self.session() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [
+            Opportunity(
+                id=row["id"],
+                source=row["source"],
+                external_id=row["external_id"],
+                kind=row["kind"],
+                title=row["title"],
+                url=row["url"],
+                repo_or_company=row["repo_or_company"],
+                language=row["language"],
+                reward_usd=row["reward_usd"],
+                hourly_usd=row["hourly_usd"],
+                competition_count=row["competition_count"],
+                created_at=row["created_at"],
+                raw_json=row["raw_json"],
+                status=row["status"],
+                priority_score=row["priority_score"],
+            )
+            for row in rows
+        ]
+
+    def get_opportunity(self, opp_id: int) -> Opportunity | None:
+        with self.session() as conn:
+            row = conn.execute("SELECT * FROM opportunities WHERE id = ?", (opp_id,)).fetchone()
+        if row is None:
+            return None
+        return Opportunity(
+            id=row["id"],
+            source=row["source"],
+            external_id=row["external_id"],
+            kind=row["kind"],
+            title=row["title"],
+            url=row["url"],
+            repo_or_company=row["repo_or_company"],
+            language=row["language"],
+            reward_usd=row["reward_usd"],
+            hourly_usd=row["hourly_usd"],
+            competition_count=row["competition_count"],
+            created_at=row["created_at"],
+            raw_json=row["raw_json"],
+            status=row["status"],
+            priority_score=row["priority_score"],
+        )
+
+    def log_time(self, opp_id: int, hours: float, notes: str = "") -> None:
+        with self.session() as conn:
+            conn.execute(
+                "INSERT INTO work_logs (opportunity_id, hours_spent, notes) VALUES (?, ?, ?)",
+                (opp_id, hours, notes),
+            )
+            conn.execute(
+                "UPDATE opportunities SET status = 'in_progress' WHERE id = ? AND status IN ('new', 'shortlisted')",
+                (opp_id,),
+            )
+
+    def mark_paid(self, opp_id: int, usd: float) -> None:
+        with self.session() as conn:
+            conn.execute(
+                "INSERT INTO work_logs (opportunity_id, earned_usd, notes) VALUES (?, ?, 'paid')",
+                (opp_id, usd),
+            )
+            conn.execute("UPDATE opportunities SET status = 'won' WHERE id = ?", (opp_id,))
+
+    def get_stats(self) -> list[dict[str, object]]:
+        with self.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    o.source AS source,
+                    COUNT(DISTINCT o.id) AS total_opps,
+                    COUNT(DISTINCT CASE WHEN o.status = 'won' THEN o.id END) AS won_count,
+                    COALESCE(SUM(w.hours_spent), 0.0) AS total_hours,
+                    COALESCE(SUM(w.earned_usd), 0.0) AS total_earned
+                FROM opportunities o
+                LEFT JOIN work_logs w ON w.opportunity_id = o.id
+                GROUP BY o.source
+                ORDER BY total_earned DESC, total_opps DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
