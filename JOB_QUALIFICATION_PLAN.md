@@ -2,6 +2,8 @@
 
 ## Quyết định sản phẩm
 
+- Token được giới hạn trong danh sách BTC, ETH, BNB, XRP, SOL, TRX, DOGE, ADA, LINK, LTC và USDT, USDC, DAI, PYUSD, USDS, FDUSD; không hỗ trợ token tùy ý theo contract. Thiếu định giá/thanh khoản hoặc cần chi trước giữ `review_needed`.
+
 - Bỏ `priority_score` khỏi logic quyết định record nào được hiển thị, thông báo hoặc xếp trước. Trường cũ có thể giữ trong DB để tương thích nhưng không dùng cho luồng mới.
 - Mặc định chỉ hiển thị cơ hội có thể bắt đầu làm task trực tiếp và nhận khoản trả đã công bố sau khi deliverable được chấp nhận; ưu tiên GitHub issue/bounty sửa lỗi.
 - Tạm ẩn job tuyển dụng phải nộp CV, trải qua quy trình ứng tuyển, hoặc có phỏng vấn trực tiếp. Người dùng có thể xem nhóm ẩn bằng tùy chọn riêng.
@@ -37,6 +39,7 @@ Không dùng điểm số, trọng số hay ngưỡng score trong các quyết �
 2. **Phân tích reward và tiền tệ chính xác**
    - Chỉ nhận reward xuất hiện trong ngữ cảnh cụ thể như `Reward`, `Bounty`, `Fixed price` hoặc API field tương ứng; không lấy nhầm con số từ nội dung tùy ý.
    - Chuẩn hóa USD và stablecoin neo USD có ghi rõ. Token khác, sats, points và prize pool cạnh tranh phải được giữ nguyên currency/loại payout, không quy đổi ngầm.
+   - Bounty token được phép vào `action_now` khi số lượng tài sản rõ ràng, định danh được nguồn độc lập xác minh, giá quy đổi ít nhất $5 còn hiệu lực, đủ thanh khoản và không cần chi trước. Dùng CoinGecko với giá tối đa 15 phút tuổi và volume 24h ít nhất $100,000 hoặc 1,000 lần giá trị bounty (lấy mức lớn hơn); volume là chỉ dấu thanh khoản, không đảm bảo giá khớp lệnh. Thiếu dữ liệu hoặc API lỗi giữ `review_needed`.
    - Sửa parser tránh lỗi đọc `10 USDC` thành `$925`; các listing/mirror trùng cùng một task phải được gộp hoặc đánh dấu trùng.
 
 3. **Phân loại quy trình làm việc**

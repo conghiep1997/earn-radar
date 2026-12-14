@@ -10,6 +10,7 @@ from pathlib import Path
 from earn_radar.hunters.base import Opportunity
 from earn_radar.config import FiltersConfig
 from earn_radar.qualification import qualify
+from earn_radar.token_market import verify_token_reward
 from earn_radar.hunters.github_bounty_hunter import refresh_github_opportunity
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -30,7 +31,7 @@ def prep_bounty(
     """Create workspace for a bounty issue, optionally shallow-clone repo, and write ACTION_PLAN.md."""
     if opp.kind != "bounty":
         raise ValueError("Only task bounties can be prepared")
-    opp = qualify(refresh_github_opportunity(opp), filters or FiltersConfig())
+    opp = qualify(verify_token_reward(refresh_github_opportunity(opp)), filters or FiltersConfig())
     if opp.category != "action_now":
         raise ValueError("; ".join(opp.classification_reasons) or "Opportunity is not actionable")
     raw_id = str(opp.id if opp.id is not None else opp.external_id)
@@ -63,6 +64,8 @@ def prep_bounty(
 
     plan_path = ws_dir / "ACTION_PLAN.md"
     reward_str = f"${opp.reward_usd:.0f}" if opp.reward_usd is not None else "Unspecified"
+    if opp.payout_type == 'token':
+        reward_str = f'{opp.reward_amount:g} {opp.currency} (~${opp.reward_usd:.2f} USD at {opp.token_price_checked_at})'
     plan_content = f"""# ACTION PLAN — {opp.title}
 
 - **Opportunity ID:** {opp.id if opp.id is not None else opp.external_id}

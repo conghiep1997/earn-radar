@@ -22,6 +22,12 @@ earn-radar list --kind bounty --limit 10
 - `earn-radar mark-paid <id> --usd 150` — Mark as won and record USD earned.
 - `earn-radar stats` — Show win rate and effective USD/hour per source.
 
+## Token bounties
+
+Fixed token bounties use a small, fixed allowlist: BTC, ETH, BNB, XRP, SOL, TRX, DOGE, ADA, LINK and LTC, plus USDT, USDC, DAI, PYUSD, USDS and FDUSD. This is a popular-asset selection, not a continuously changing market-cap ranking. Unknown tickers and contract-specific variants stay in `review_needed`.
+
+The published token quantity must convert to at least $5 using a CoinGecko quote at most 15 minutes old. The liquidity screen uses 24-hour volume of at least $100,000 and 1,000 times the bounty value; volume is a proxy, not a guaranteed execution price. API failures, stale quotes, testnet tokens, required gas/deposits/staking or unclear terms stay in review. Existing explicit USD/USDC/USDT fixed-price behavior remains supported; other allowlisted assets use market verification. Hourly token amounts remain for review. Alerts show the original quantity, estimated USD value and quote time.
+
 ## Scheduled scans and notification history
 
 The main-branch workflow serializes scans and restores SQLite history from GitHub Actions cache before scanning. Each run saves a new cache snapshot, including successful notification timestamps, so later runs update existing opportunities and skip delivered alerts. Re-running the same workflow attempt also saves a distinct snapshot. PR CI runs tests without sending notifications.

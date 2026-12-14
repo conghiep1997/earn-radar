@@ -20,6 +20,7 @@ from earn_radar.hunters.github_bounty_hunter import GitHubBountyHunter, refresh_
 from earn_radar.hunters.remote_job_hunter import RemoteJobHunter
 from earn_radar.notifier.dispatcher import Notifier
 from earn_radar.qualification import extract_evidence, qualify
+from earn_radar.token_market import verify_token_reward
 
 app = typer.Typer(help="earn-radar: Hunt >=5 USD/hr bounties & remote jobs.")
 console = Console()
@@ -66,7 +67,7 @@ def scan(
         fetched.extend(rj.fetch())
         errors.extend(rj.errors)
 
-    fetched = [qualify(extract_evidence(opp), cfg.filters) for opp in fetched]
+    fetched = [qualify(verify_token_reward(extract_evidence(opp)), cfg.filters) for opp in fetched]
     inserted, updated = db.upsert_opportunities(fetched)
 
     notifier = Notifier(
@@ -82,7 +83,7 @@ def scan(
         try:
             if opp.url.startswith("https://github.com/"):
                 opp = refresh_github_opportunity(opp)
-            opp = qualify(opp, cfg.filters)
+            opp = qualify(verify_token_reward(opp), cfg.filters)
         except ValueError as exc:
             opp.category = "review_needed"
             opp.source_state = "unknown"
@@ -152,6 +153,10 @@ def list_opportunities(
             if opp.reward_usd is not None
             else (f"${opp.hourly_usd:.0f}/hr" if opp.hourly_usd is not None else "-")
         )
+        if opp.payout_type == 'token':
+            rate = f'{opp.reward_amount:g} {opp.currency}' if opp.reward_amount is not None else opp.currency
+            if opp.reward_usd is not None:
+                rate += f' (~${opp.reward_usd:.2f})'
         table.add_row(
             str(opp.id or ""),
             opp.kind,

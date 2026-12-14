@@ -13,6 +13,7 @@
 ## 3. Qualification & Filtering (`earn-radar`)
 - Only alert on opportunities with **confirmed** `reward_usd` (`>= $5`) or `hourly_usd` (`>= $5/hr`), matching `target_stacks`, and **no** upfront deposit/entry fee. Do not use priority scores for qualification, ordering, or notifications.
 - Verify GitHub issues are still `OPEN` before prepping or coding.
+- Token bounties are allowed only with independently verified asset identity, fresh USD conversion >= $5, verified liquidity and no upfront spending. Missing evidence stays review_needed.
 
 ## 4. Vision & UI Tasks
 - Use a vision-optimized model (e.g. Terra / Pro-vision) whenever verifying UI, screenshots, or visual layouts.
