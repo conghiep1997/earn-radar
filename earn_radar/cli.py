@@ -75,7 +75,13 @@ def scan(
         telegram_enabled=cfg.notifier.telegram_enabled,
         discord_enabled=cfg.notifier.discord_enabled,
     )
-    alerts_sent = notifier.notify(fetched)
+    unnotified = db.get_unnotified_opportunities(cfg.notifier.min_priority_score)
+    alerts_sent = notifier.notify(unnotified)
+    if alerts_sent > 0:
+        notified_ids = getattr(notifier, "notified_ids", []) or [
+            opp.id for opp in unnotified if opp.id is not None
+        ]
+        db.mark_notified(notified_ids)
     errors.extend(notifier.errors)
 
     for err in errors:
@@ -206,6 +212,31 @@ def cmd_mark_paid(
         raise typer.Exit(code=1)
     db.mark_paid(opp_id, usd)
     console.print(f"[green]Marked opportunity {opp_id} as won (${usd:.2f}).[/green]")
+
+
+@app.command("status")
+def cmd_status(
+    opp_id: int = typer.Argument(..., help="Opportunity ID"),
+    status: StatusChoice = typer.Argument(
+        ...,
+        help="New status: new|shortlisted|in_progress|submitted|won|lost",
+    ),
+    config_path: Optional[Path] = typer.Option(None, "--config", "-c"),
+    db_path: Optional[Path] = typer.Option(None, "--db"),
+) -> None:
+    """Update the lifecycle status of an opportunity."""
+    cfg = _load_cfg_or_exit(config_path)
+    db = Database(db_path or cfg.database.path)
+    db.migrate()
+    try:
+        updated = db.update_status(opp_id, status)
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1)
+    if not updated:
+        console.print(f"[red]Opportunity {opp_id} not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Updated opportunity {opp_id} status to {status}.[/green]")
 
 
 @app.command("stats")

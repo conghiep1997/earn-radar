@@ -22,6 +22,12 @@ _REWARD_PATTERNS = [
 ]
 
 
+_SOURCE_URL_RE = re.compile(
+    r"(?:Source URL|Original|Enlace|原始链接)[^\n]*?(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+)",
+    re.I,
+)
+
+
 def parse_reward_usd(text: str) -> float | None:
     """Extract the first positive USD reward amount from issue title/body/labels."""
     if not text:
@@ -121,6 +127,9 @@ class GitHubBountyHunter(BaseHunter):
                     if not ext_id or not title or not html_url or ext_id in results:
                         continue
                     body = item.get("body") or ""
+                    src_match = _SOURCE_URL_RE.search(body)
+                    if src_match:
+                        html_url = src_match.group(1).strip()
                     raw_labels = item.get("labels") or []
                     label_names = [
                         lbl.get("name", "")

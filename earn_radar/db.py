@@ -9,6 +9,15 @@ from typing import Iterable, Iterator
 
 from earn_radar.hunters.base import Opportunity
 
+VALID_STATUSES: tuple[str, ...] = (
+    "new",
+    "shortlisted",
+    "in_progress",
+    "submitted",
+    "won",
+    "lost",
+)
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (
         1,
@@ -58,7 +67,39 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             """,
         ],
     ),
+    (
+        3,
+        "add_notified_at_column",
+        [
+            "ALTER TABLE opportunities ADD COLUMN notified_at TEXT",
+            """
+            CREATE INDEX IF NOT EXISTS idx_opportunities_unnotified
+                ON opportunities (notified_at, priority_score DESC)
+            """,
+        ],
+    ),
 ]
+
+
+def _row_to_opportunity(row: sqlite3.Row) -> Opportunity:
+    """Convert a SQLite row from opportunities into an Opportunity model."""
+    return Opportunity(
+        id=row["id"],
+        source=row["source"],
+        external_id=row["external_id"],
+        kind=row["kind"],
+        title=row["title"],
+        url=row["url"],
+        repo_or_company=row["repo_or_company"],
+        language=row["language"],
+        reward_usd=row["reward_usd"],
+        hourly_usd=row["hourly_usd"],
+        competition_count=row["competition_count"],
+        created_at=row["created_at"],
+        raw_json=row["raw_json"],
+        status=row["status"],
+        priority_score=row["priority_score"],
+    )
 
 
 class Database:
@@ -184,49 +225,52 @@ class Database:
 
         with self.session() as conn:
             rows = conn.execute(query, params).fetchall()
-        return [
-            Opportunity(
-                id=row["id"],
-                source=row["source"],
-                external_id=row["external_id"],
-                kind=row["kind"],
-                title=row["title"],
-                url=row["url"],
-                repo_or_company=row["repo_or_company"],
-                language=row["language"],
-                reward_usd=row["reward_usd"],
-                hourly_usd=row["hourly_usd"],
-                competition_count=row["competition_count"],
-                created_at=row["created_at"],
-                raw_json=row["raw_json"],
-                status=row["status"],
-                priority_score=row["priority_score"],
-            )
-            for row in rows
-        ]
+        return [_row_to_opportunity(row) for row in rows]
+
+    def get_unnotified_opportunities(self, min_score: float) -> list[Opportunity]:
+        """Return opportunities not yet notified whose priority_score >= min_score."""
+        with self.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM opportunities
+                WHERE notified_at IS NULL AND priority_score >= ?
+                ORDER BY priority_score DESC, created_at DESC
+                """,
+                (min_score,),
+            ).fetchall()
+        return [_row_to_opportunity(row) for row in rows]
+
+    def mark_notified(self, opp_ids: list[int]) -> int:
+        """Stamp notified_at on unnotified opportunities matching opp_ids.
+
+        Returns the number of rows marked.
+        """
+        unique_ids = list(dict.fromkeys(opp_ids))
+        if not unique_ids:
+            return 0
+        marked = 0
+        chunk_size = 500
+        with self.session() as conn:
+            for idx in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE opportunities
+                    SET notified_at = datetime('now')
+                    WHERE notified_at IS NULL AND id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+                marked += cursor.rowcount
+        return marked
 
     def get_opportunity(self, opp_id: int) -> Opportunity | None:
         with self.session() as conn:
             row = conn.execute("SELECT * FROM opportunities WHERE id = ?", (opp_id,)).fetchone()
         if row is None:
             return None
-        return Opportunity(
-            id=row["id"],
-            source=row["source"],
-            external_id=row["external_id"],
-            kind=row["kind"],
-            title=row["title"],
-            url=row["url"],
-            repo_or_company=row["repo_or_company"],
-            language=row["language"],
-            reward_usd=row["reward_usd"],
-            hourly_usd=row["hourly_usd"],
-            competition_count=row["competition_count"],
-            created_at=row["created_at"],
-            raw_json=row["raw_json"],
-            status=row["status"],
-            priority_score=row["priority_score"],
-        )
+        return _row_to_opportunity(row)
 
     def log_time(self, opp_id: int, hours: float, notes: str = "") -> None:
         with self.session() as conn:
@@ -246,6 +290,22 @@ class Database:
                 (opp_id, usd),
             )
             conn.execute("UPDATE opportunities SET status = 'won' WHERE id = ?", (opp_id,))
+
+    def update_status(self, opp_id: int, status: str) -> bool:
+        """Update an opportunity's lifecycle status.
+
+        Raises ValueError if status is not in VALID_STATUSES.
+        Returns True if a matching opportunity row existed.
+        """
+        if status not in VALID_STATUSES:
+            allowed = ", ".join(VALID_STATUSES)
+            raise ValueError(f"Invalid status '{status}'. Must be one of: {allowed}")
+        with self.session() as conn:
+            cursor = conn.execute(
+                "UPDATE opportunities SET status = ? WHERE id = ?",
+                (status, opp_id),
+            )
+            return cursor.rowcount > 0
 
     def get_stats(self) -> list[dict[str, object]]:
         with self.session() as conn:
