@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 
 import httpx
+import pytest
 from typer.testing import CliRunner
 
 from earn_radar.cli import app
@@ -197,7 +198,8 @@ def test_cli_scan_does_not_renotify_on_repeat_runs(tmp_path: Path, monkeypatch) 
     res2 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res2.exit_code == 0, res2.output
     assert "Inserted: 0 | Updated: 2 | Alerts: 0" in res2.output
-    assert len(sent_texts) == 1
+    assert len(sent_texts) == 2
+    assert json.loads(sent_texts[1])["disable_notification"] is True
 
     # Run 3: a brand new qualifying opportunity arrives; only the new one is notified.
     new_bounty = Opportunity(
@@ -215,8 +217,8 @@ def test_cli_scan_does_not_renotify_on_repeat_runs(tmp_path: Path, monkeypatch) 
     res3 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res3.exit_code == 0, res3.output
     assert "Inserted: 1 | Updated: 2 | Alerts: 1" in res3.output
-    assert len(sent_texts) == 2
-    assert "New Python SQL bounty" in sent_texts[1]
+    assert len(sent_texts) == 3
+    assert "New Python SQL bounty" in sent_texts[2]
 
 
 def test_cli_scan_retries_failed_notification_without_duplicate_for_succeeded(
@@ -302,4 +304,56 @@ def test_cli_scan_retries_failed_notification_without_duplicate_for_succeeded(
     res3 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res3.exit_code == 0, res3.output
     assert "Alerts: 0" in res3.output
-    assert len(sent_titles) == 2
+    assert len(sent_titles) == 3
+    assert json.loads(sent_titles[-1])["disable_notification"] is True
+
+
+@pytest.mark.parametrize("scenario", ["empty", "ineligible", "source_error", "disabled", "delivery_error"])
+def test_scan_silent_status_matches_scan_result(tmp_path, monkeypatch, scenario) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "sources:\n  github_bounty:\n    enabled: " + ("false" if scenario == "disabled" else "true")
+        + "\n  remote_job:\n    enabled: false\nnotifier:\n  telegram_enabled: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    payloads = []
+    original_client = httpx.Client
+
+    def handler(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(500 if scenario == "delivery_error" else 200, json={"ok": scenario != "delivery_error"})
+
+    monkeypatch.setattr("earn_radar.notifier.dispatcher.httpx.Client", lambda **kwargs: original_client(transport=httpx.MockTransport(handler)))
+    opportunity = Opportunity(source="github_bounty", external_id="silent", kind="bounty", title="Python task", url="https://github.com/org/repo/issues/9", created_at="2026-12-14", reward_usd=20)
+    if scenario == "delivery_error":
+        actionable(opportunity)
+
+    def fetch(hunter):
+        if scenario == "source_error":
+            hunter.errors.append("GitHub returned HTTP 503")
+        return [opportunity] if scenario in {"ineligible", "delivery_error"} else []
+
+    monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", fetch)
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
+    result = runner.invoke(app, ["scan", "--config", str(cfg), "--db", str(tmp_path / "test.db")])
+    assert result.exit_code == 0, result.output
+    assert "Alerts: 0" in result.output
+    if scenario == "disabled":
+        assert not payloads
+        assert "Telegram scan status sent" not in result.output
+    elif scenario == "delivery_error":
+        assert len(payloads) == 1
+        assert not payloads[0].get("disable_notification", False)
+        assert "Telegram scan status sent" not in result.output
+    else:
+        assert len(payloads) == 1
+        assert payloads[0]["disable_notification"] is True
+        assert "Telegram scan status sent (silent)." in result.output
+        if scenario == "source_error":
+            assert "chưa hoàn chỉnh" in payloads[0]["text"]
+        elif scenario == "empty":
+            assert "không trả về cơ hội" in payloads[0]["text"]
+        else:
+            assert "chưa có task mới" in payloads[0]["text"].lower()

@@ -1,6 +1,7 @@
 """Unit tests for Telegram & Discord Notifier."""
 
 from datetime import datetime, timezone
+import json
 
 import httpx
 import pytest
@@ -8,7 +9,38 @@ import pytest
 from earn_radar.config import FiltersConfig
 
 from earn_radar.hunters.base import Opportunity
-from earn_radar.notifier.dispatcher import Notifier
+from earn_radar.notifier.dispatcher import Notifier, _fit_message, _format_message
+
+
+def test_silent_scan_status_retries_without_marking_opportunities(monkeypatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setattr("earn_radar.notifier.dispatcher.time.sleep", lambda _: None)
+    payloads = []
+
+    def handler(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return httpx.Response(429, json={"parameters": {"retry_after": 0}})
+        return httpx.Response(200, json={"ok": True})
+
+    notifier = Notifier(telegram_enabled=True, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    notifier.notified_ids = [42]
+    assert notifier.notify_scan_status(fetched_count=0)
+    assert len(payloads) == 2
+    assert all(p["disable_notification"] is True for p in payloads)
+    assert "không trả về cơ hội" in payloads[-1]["text"]
+    assert notifier.notified_ids == [42]
+
+
+@pytest.mark.parametrize("telegram_enabled,token,chat_id", [(False,"token","chat"), (True,"","chat"), (True,"token","")])
+def test_silent_scan_status_obeys_configuration(monkeypatch, telegram_enabled, token, chat_id) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", token)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", chat_id)
+    calls = []
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(200)))
+    assert not Notifier(telegram_enabled=telegram_enabled, client=client).notify_scan_status(fetched_count=0)
+    assert not calls
 
 
 def test_notifier_uses_qualification_instead_of_score(monkeypatch) -> None:
@@ -59,6 +91,80 @@ def _make_high_opp(ext_id: str) -> Opportunity:
         source_state="open",
         verified_at=datetime.now(timezone.utc).isoformat(),
     )
+
+
+def test_telegram_message_is_scannable_and_shows_matching_stack() -> None:
+    opportunity = _make_high_opp("1")
+    opportunity.reward_amount = opportunity.reward_usd = 25.0
+    opportunity.language = "bounty, good first issue, python"
+    opportunity.repo_or_company = "org/repo"
+
+    message = _format_message(opportunity)
+
+    assert message.startswith("🎯 Bounty · GitHub\nHigh bounty 1 Python")
+    assert "💵 Pay: $25 USD" in message
+    assert "Stack: python" in message
+    assert "Stack: bounty" not in message
+    assert "Repository: org/repo" in message
+    assert "Task: Fix Python regression" in message
+    assert "Acceptance: Regression tests pass and maintainer accepts the fix" in message
+    assert "Submit: Submit a pull request" in message
+    assert message.index("💵 Pay:") < message.index("Task:") < message.index("Open task:")
+    assert "Score" not in message
+
+
+def test_telegram_token_message_preserves_amount_price_and_quote_details() -> None:
+    opportunity = _make_high_opp("1").model_copy(update={
+        "payout_type": "token",
+        "reward_amount": 100.0,
+        "currency": "DOGE",
+        "reward_usd": 5.4,
+        "token_network": "Dogecoin",
+        "token_price_usd": 0.054,
+        "token_price_checked_at": "2026-12-14T10:00:00+00:00",
+        "token_price_source": "https://api.coingecko.com/api/v3/coins/markets",
+    })
+
+    message = _format_message(opportunity)
+
+    assert "Pay: 100 DOGE (≈ $5.40 USD)" in message
+    assert "Network: Dogecoin" in message
+    assert "Market quote: $0.054 USD/DOGE · CoinGecko · checked 2026-12-14T10:00:00+00:00" in message
+    assert "api.coingecko.com" not in message
+
+
+def test_fixed_stablecoin_message_shows_known_network() -> None:
+    opportunity = _make_high_opp("1").model_copy(update={
+        "reward_amount": 10.0,
+        "reward_usd": 10.0,
+        "currency": "USDC",
+        "token_network": "Base",
+    })
+
+    assert "Network: Base" in _format_message(opportunity)
+
+
+def test_long_message_keeps_complete_task_url_when_fitting_discord_limit() -> None:
+    task_url = "https://jobs.example/task?id=" + ("x" * 1200)
+    opportunity = _make_high_opp("1").model_copy(update={
+        "title": "A very long title " * 40,
+        "deliverable": "Complete this task " * 50,
+        "acceptance_criteria": "Acceptance condition " * 50,
+        "submission_method": "Submit a pull request " * 50,
+        "url": task_url,
+    })
+
+    message = _format_message(opportunity)
+    fitted = _fit_message(message, 2000)
+
+    assert len(fitted) <= 2000
+    assert fitted.endswith(f"Open task: {task_url}")
+
+
+def test_message_is_skipped_when_complete_url_cannot_fit() -> None:
+    text = "Alert\n\nOpen task: https://example.com/" + ("x" * 2000)
+
+    assert _fit_message(text, 2000) is None
 
 
 def test_notifier_rate_limits_between_multiple_telegram_messages(monkeypatch) -> None:

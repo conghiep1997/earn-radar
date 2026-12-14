@@ -77,6 +77,7 @@ def scan(
     )
     fetched_keys = {(opp.source, opp.external_id) for opp in fetched}
     unnotified: list[Opportunity] = []
+    verification_errors = 0
     for opp in db.get_unnotified_opportunities():
         if (opp.source, opp.external_id) not in fetched_keys:
             continue
@@ -85,6 +86,7 @@ def scan(
                 opp = refresh_github_opportunity(opp)
             opp = qualify(verify_token_reward(opp), cfg.filters)
         except ValueError as exc:
+            verification_errors += 1
             opp.category = "review_needed"
             opp.source_state = "unknown"
             opp.verified_at = None
@@ -96,6 +98,9 @@ def scan(
     if alerts_sent > 0:
         notified_ids = notifier.notified_ids
         db.mark_notified(notified_ids)
+    if not unnotified and (cfg.sources.github_bounty.enabled or cfg.sources.remote_job.enabled):
+        if notifier.notify_scan_status(fetched_count=len(fetched), source_errors=len(errors) + verification_errors):
+            console.print("Telegram scan status sent (silent).")
     errors.extend(notifier.errors)
 
     stored = [db.get_opportunity(opp.id) for opp in db.list_opportunities(category="all", limit=1000000)
