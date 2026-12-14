@@ -8,6 +8,9 @@ import subprocess
 from pathlib import Path
 
 from earn_radar.hunters.base import Opportunity
+from earn_radar.config import FiltersConfig
+from earn_radar.qualification import qualify
+from earn_radar.hunters.github_bounty_hunter import refresh_github_opportunity
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -22,8 +25,14 @@ def prep_bounty(
     workspaces_dir: Path = Path("workspaces"),
     *,
     clone: bool = True,
+    filters: FiltersConfig | None = None,
 ) -> Path:
     """Create workspace for a bounty issue, optionally shallow-clone repo, and write ACTION_PLAN.md."""
+    if opp.kind != "bounty":
+        raise ValueError("Only task bounties can be prepared")
+    opp = qualify(refresh_github_opportunity(opp), filters or FiltersConfig())
+    if opp.category != "action_now":
+        raise ValueError("; ".join(opp.classification_reasons) or "Opportunity is not actionable")
     raw_id = str(opp.id if opp.id is not None else opp.external_id)
     ws_root = workspaces_dir.resolve()
     ws_dir = (ws_root / f"bounty-{_safe_slug(raw_id)}").resolve()
@@ -60,6 +69,8 @@ def prep_bounty(
 - **Source:** {opp.source}
 - **Repo:** {opp.repo_or_company or 'N/A'}
 - **Reward:** {reward_str}
+- **Acceptance:** {opp.acceptance_criteria}
+- **Submission:** {opp.submission_method}
 - **URL:** {opp.url}
 - **Workspace:** {clone_status}
 

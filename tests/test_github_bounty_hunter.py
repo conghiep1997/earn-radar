@@ -13,7 +13,7 @@ def test_parse_reward_usd() -> None:
     assert parse_reward_usd("[$150] Fix memory leak") == 150.0
     assert parse_reward_usd("Reward: USD 250") == 250.0
     assert parse_reward_usd("Bounty 1,200$") == 1200.0
-    assert parse_reward_usd("$0 then $200") == 200.0
+    assert parse_reward_usd("$0 then $200") is None
     assert parse_reward_usd("No reward mentioned") is None
 
 
@@ -113,3 +113,56 @@ def test_github_bounty_hunter_unwraps_bounty_plaza_source_url() -> None:
     assert len(items) == 1
     assert items[0].url == "https://github.com/upstream-org/core-lib/issues/321"
     assert items[0].reward_usd == 250.0
+
+
+def test_reward_parser_context_currency_and_mirror_amounts() -> None:
+    assert parse_reward_usd("[$925] Python task\nReward: 10 USDC") == 10
+    assert parse_reward_usd("Reward: 15 USDT") == 15
+    assert parse_reward_usd("Bounty: 30 points") is None
+    assert parse_reward_usd("Bounty: 1000 sats") is None
+    assert parse_reward_usd("The company raised $200000") is None
+    assert parse_reward_usd("Prize pool: $5000") is None
+    assert parse_reward_usd("Bounty: up to $100") is None
+    assert parse_reward_usd("Bounty: $5 or $10") is None
+
+
+def test_refresh_replaces_mirror_evidence_and_preserves_work_state() -> None:
+    from earn_radar.hunters.base import Opportunity
+    from earn_radar.hunters.github_bounty_hunter import refresh_github_opportunity
+    old = Opportunity(source='github_bounty', external_id='7', kind='bounty', title='old',
+        url='https://github.com/acme/tool/issues/7', created_at='', status='in_progress',
+        reward_confirmed=True, reward_usd=925, upfront_cost=False)
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == '/repos/acme/tool/issues/7'
+        return httpx.Response(200, json={'title': 'Python fix', 'state': 'closed',
+            'body': 'Reward: 10 USDC', 'labels': [{'name': 'python'}]})
+    fresh = refresh_github_opportunity(old, httpx.Client(transport=httpx.MockTransport(handler)))
+    assert fresh.reward_usd == 10
+    assert fresh.source_state == 'closed'
+    assert fresh.status == 'in_progress'
+    assert fresh.upfront_cost is None
+    assert fresh.verified_at
+
+
+def test_refresh_failure_rejects_unverified_issue() -> None:
+    import pytest
+    from earn_radar.hunters.base import Opportunity
+    from earn_radar.hunters.github_bounty_hunter import refresh_github_opportunity
+    opp = Opportunity(source='github_bounty', external_id='7', kind='bounty', title='old',
+        url='https://github.com/acme/tool/issues/7', created_at='')
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403))) as client:
+        with pytest.raises(ValueError, match='Unable to verify'):
+            refresh_github_opportunity(opp, client)
+
+
+def test_mirror_repo_is_canonical_and_state_unknown() -> None:
+    payload = {'items': [dict(id=1, title='Python fix', state='open',
+        html_url='https://github.com/mirror/tasks/issues/1',
+        repository_url='https://api.github.com/repos/mirror/tasks',
+        body='Original: https://github.com/upstream/core/issues/5\nReward: 10 USDC',
+        created_at='2026-12-14T00:00:00Z')]}
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200,json=payload))) as client:
+        result = GitHubBountyHunter(labels=['bounty'], client=client).fetch()[0]
+    assert result.repo_or_company == 'upstream/core'
+    assert result.source_state == 'unknown'
+    assert result.verified_at is None

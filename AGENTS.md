@@ -11,7 +11,7 @@
 - Never commit `.env`, `*.db`, API tokens, or private keys.
 
 ## 3. Qualification & Filtering (`earn-radar`)
-- Only alert on opportunities with **confirmed** `reward_usd` (`>= $50`) or `hourly_usd` (`>= $5/hr`), matching `target_stacks`, and **no** upfront deposit/entry fee.
+- Only alert on opportunities with **confirmed** `reward_usd` (`>= $5`) or `hourly_usd` (`>= $5/hr`), matching `target_stacks`, and **no** upfront deposit/entry fee. Do not use priority scores for qualification, ordering, or notifications.
 - Verify GitHub issues are still `OPEN` before prepping or coding.
 
 ## 4. Vision & UI Tasks

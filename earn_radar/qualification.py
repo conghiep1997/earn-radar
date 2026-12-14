@@ -1,0 +1,157 @@
+"""Evidence-based qualification. Missing evidence never grants eligibility."""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timedelta, timezone
+
+from earn_radar.config import FiltersConfig
+from earn_radar.hunters.base import Opportunity
+
+_MONEY = re.compile(r"(?:(?P<prefix>\$|USD)\s*(?P<a>\d+(?:,\d{3})*(?:\.\d+)?)(?P<scale>[kKmM])?|(?P<b>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<suffix>USDC|USDT|USD|sats?|points?|[A-Z][A-Z0-9]{1,9})\b|(?P<c>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<dollar>\$))", re.I)
+_CONTEXT = re.compile(r"\b(?:reward|bounty|fixed[ -]price|payment|payout|pay|rate)\b", re.I)
+_UNCERTAIN = re.compile(r"\b(?:prize[ -]pool|hackathon|first place|contest|competition|leaderboard|lottery|up to|winners?|top \d+|not guaranteed|may receive|at our discretion|not (?:a |an )?(?:reward|bounty)|no guaranteed)\b", re.I)
+
+
+def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
+    """Parse a labelled payout, preserving non-USD units and uncertain prizes.
+
+    Explicit reward lines take precedence over a bracketed bounty title, which
+    prevents a mirror's headline conversion replacing the actual source amount.
+    Multiple conflicting amounts remain unconfirmed.
+    """
+    lines = text.splitlines()
+    labelled = [line for line in lines if re.match(r'\s*(?:[-*]\s*)?(?:\*\*)?(?:reward|bounty|fixed[ -]price|payment|payout|pay|rate|hourly rate)(?:\*\*)?\s*(?::|(?=\$|USD|\d))', line, re.I) and _MONEY.search(line)]
+    candidates = labelled or [line for line in lines[:1] if re.match(r"\s*\[\s*(?:\$|USD\b)", line, re.I)]
+    parsed: list[tuple[float, str]] = []
+    for line in candidates:
+        for match in _MONEY.finditer(line):
+            value = float((match.group('a') or match.group('b') or match.group('c')).replace(',', ''))
+            scale = (match.group('scale') or '').lower()
+            if scale:
+                value *= 1000 if scale == 'k' else 1000000
+            unit = (match.group('prefix') or match.group('suffix') or match.group('dollar')).upper()
+            if unit == '$':
+                unit = 'USD'
+            if value > 0:
+                parsed.append((value, unit))
+    if not parsed:
+        return None, '', 'unknown', False
+    amount, currency = parsed[0]
+    paid_in = re.findall(r'paid in ([A-Za-z0-9]+)', text, re.I)
+    paid_in += [unit for line in candidates for unit in re.findall(r'\bin ([A-Za-z0-9]+)\b', line, re.I)]
+    if any(re.search(r'winning|/(?:year|yr)|per (?:year|annum)', line, re.I) for line in candidates):
+        return amount, currency, 'unknown', False
+    uncertain = any(unit.upper() not in {'USD', 'USDC', 'USDT'} for unit in paid_in) or bool(_UNCERTAIN.search(text)) or bool(re.search(r'only the best|in (?:ETH|BTC|tokens)', text, re.I)) or any(
+        re.search(r'\b(?:no (?:reward|bounty)|(?:points?|sats?|CAD|AUD|EUR|GBP)|in tokens?)\b|\d\s*[-ÃƒÂ¯Ã‚Â¿Ã‚Â½]\s*\d', line, re.I)
+        for line in candidates
+    ) or any(re.search(r'/month|/week|/day|per (?:month|week|day)|\d+\s*(?:to|[-\u2013\u2014])\s*\$?\d+', line, re.I) for line in candidates)
+    payout = 'contest' if uncertain else ('fixed' if currency in {'USD', 'USDC', 'USDT'} else 'token')
+    if payout == 'fixed' and any(re.search(r'(?:/\s*h(?:ou)?r|per hour)', line, re.I) for line in candidates):
+        payout = 'hourly'
+    return amount, currency, payout, not uncertain and len(set(parsed)) == 1 and payout in {'fixed', 'hourly'}
+
+
+def _field(text: str, names: str) -> str:
+    match = re.search(rf"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?(?:{names})(?:\*\*)?[ \t]*:[ \t]*(.+)$", text, re.I | re.M)
+    return match.group(1).strip().strip('*').strip() if match else ''
+
+
+def extract_evidence(opp: Opportunity) -> Opportunity:
+    """Extract explicit source terms; absence of a fee mention is unknown."""
+    result = opp.model_copy(deep=True)
+    try:
+        payload = json.loads(opp.raw_json)
+    except (ValueError, TypeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    body = str(payload.get('body') or payload.get('description') or payload.get('text') or '')
+    text = f'{opp.title}\n{body}'
+    amount, currency, payout, confirmed = parse_reward(text)
+    result.reward_amount, result.currency = amount, currency
+    result.payout_type, result.reward_confirmed = payout, confirmed
+    result.reward_usd = amount if confirmed and payout == 'fixed' and currency in {'USD', 'USDC', 'USDT'} else None
+    result.hourly_usd = amount if confirmed and payout == 'hourly' else None
+    result.deliverable = _field(body, r'deliverable|task|scope')
+    result.acceptance_criteria = _field(body, r'acceptance criteria|acceptance|definition of done')
+    result.submission_method = _field(body, r'submission|submit|how to submit')
+    result.deadline = _field(body, r'deadline|submissions close') or None
+    # Negative assertions must be explicit; positive requirements take precedence.
+    result.requires_application = False if re.search(r'\b(?:no (?:application|CV|resume)(?: required)?(?![ \t]+fee)|no hiring process|start directly)\b', text, re.I) else None
+    result.requires_interview = False if re.search(r'\bno (?:live |spoken )?interviews?\b', text, re.I) else None
+    positive_text = re.sub(r'\bno (?:application|CV|resume|(?:live |spoken )?interviews?)(?: required)?\b', '', text, flags=re.I)
+    if re.search(r'\b(?:must apply|apply (?:first|now|here|with|for|before)|send (?:your |a )?(?:CV|resume)|(?:CV|resume|application) required)\b', positive_text, re.I):
+        result.requires_application = True
+    if re.search(r'\binterviews?\b', positive_text, re.I):
+        result.requires_interview = True
+    no_fee = re.search(r'\b(?:no (?:upfront (?:costs?|fees?|payment)|fees?|deposit|entry fee)|free to (?:participate|submit))\b', text, re.I)
+    result.upfront_cost = False if no_fee else None
+    fee_text = re.sub(r'\bno (?:upfront (?:costs?|fees?|payment)|fees?|deposit|entry fee)\b', '', text, flags=re.I)
+    fee_evidence = re.search(r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|costs? \$|(?:must )?(?:purchase|buy) (?:API )?credits|must (?:deposit|purchase|buy|pay)|requires? (?:a )?(?:deposit|payment|paid API|credits)|on-chain (?:fee|cost)|(?:API|transaction|network) fees?)\b', fee_text, re.I)
+    if fee_evidence:
+        result.upfront_cost = True
+    if re.search(r'\b(?:upfront|application|registration|entry) fees?\b|\bpay\b.{0,35}\bfee\b', fee_text, re.I):
+        result.upfront_cost = True
+    payload_url = str(payload.get('html_url') or '').rstrip('/').lower()
+    state = str(payload.get('state') or '').lower()
+    result.source_state = state if state in {'open', 'closed'} else 'unknown'
+    if result.verified_at is None and result.source_state == 'open' and not payload_url:
+        result.verified_at = datetime.now(timezone.utc).isoformat()
+    if payload_url and payload_url != opp.url.rstrip('/').lower():
+        result.source_state = 'unknown'
+    return result
+
+
+def _date(raw: str | None) -> datetime | None:
+    try:
+        value = datetime.fromisoformat(raw.replace('Z', '+00:00')) if raw else None
+        return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
+    except (ValueError, TypeError):
+        return None
+
+
+def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = None) -> Opportunity:
+    result = opp.model_copy(deep=True)
+    reasons: list[str] = []
+    current = now or datetime.now(timezone.utc)
+    expiry = _date(opp.deadline)
+    if opp.source_state == 'closed' or (expiry and expiry <= current):
+        result.category = 'closed_or_expired'
+        result.classification_reasons = ['Source closed or deadline expired']
+        return result
+    if (opp.kind == 'job' and (opp.requires_application is not False or opp.requires_interview is not False)) or opp.requires_application is True or opp.requires_interview is True:
+        result.category = 'hidden_application'
+        result.classification_reasons = ['Recruitment/application/interview workflow']
+        return result
+    if opp.duplicate_of:
+        reasons.append('Duplicate canonical issue')
+    if not opp.reward_confirmed or opp.payout_type not in {'fixed', 'hourly'} or opp.currency not in {'USD', 'USDC', 'USDT'}:
+        reasons.append('Payout is not confirmed USD/stablecoin compensation')
+    value = opp.hourly_usd if opp.payout_type == 'hourly' else opp.reward_usd
+    threshold = filters.min_hourly_usd if opp.payout_type == 'hourly' else filters.min_bounty_usd
+    if value is None or value < threshold:
+        reasons.append('Missing payout or below minimum')
+    if opp.reward_amount is None or (value is not None and opp.reward_amount != value):
+        reasons.append('Payout amount is inconsistent')
+    haystack = f'{opp.title} {opp.language} {opp.repo_or_company}'.lower()
+    if not any(stack.strip().lower() in haystack for stack in filters.target_stacks if stack.strip()):
+        reasons.append('No matching target stack')
+    for value, label in [(opp.requires_application, 'Application requirement'), (opp.requires_interview, 'Interview requirement'), (opp.upfront_cost, 'Upfront cost')]:
+        if value is not False:
+            reasons.append(f'{label} present or unknown')
+    for value, label in [(opp.deliverable, 'Deliverable'), (opp.acceptance_criteria, 'Acceptance criteria'), (opp.submission_method, 'Submission method')]:
+        if not value.strip():
+            reasons.append(f'{label} missing')
+    if opp.source_state != 'open':
+        reasons.append('Open state unverified')
+    verified = _date(opp.verified_at)
+    if verified is None or verified > current + timedelta(minutes=5) or current - verified > timedelta(hours=24):
+        reasons.append('Source verification missing or stale')
+    if opp.deadline and expiry is None:
+        reasons.append('Deadline invalid')
+    if not re.fullmatch(r'https://github\.com/[^/]+/[^/]+/issues/\d+/?', opp.url) and expiry is None:
+        reasons.append('Listing deadline unverified')
+    result.category = 'review_needed' if reasons else 'action_now'
+    result.classification_reasons = reasons or ['Confirmed direct task with no upfront cost']
+    return result

@@ -25,7 +25,24 @@ class Opportunity(BaseModel):
     created_at: str
     raw_json: str = "{}"
     status: Literal["new", "shortlisted", "in_progress", "submitted", "won", "lost"] = "new"
+    # Kept solely for compatibility with old databases; never a qualification signal.
     priority_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    category: Literal["action_now", "hidden_application", "review_needed", "closed_or_expired"] = "review_needed"
+    reward_amount: float | None = Field(default=None, ge=0.0)
+    currency: str = ""
+    payout_type: str = "unknown"
+    reward_confirmed: bool = False
+    requires_application: bool | None = None
+    requires_interview: bool | None = None
+    upfront_cost: bool | None = None
+    deliverable: str = ""
+    acceptance_criteria: str = ""
+    submission_method: str = ""
+    deadline: str | None = None
+    source_state: str = "unknown"
+    verified_at: str | None = None
+    classification_reasons: list[str] = Field(default_factory=list)
+    duplicate_of: str | None = None
 
 
 class BaseHunter(ABC):

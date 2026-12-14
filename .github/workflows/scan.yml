@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: opportunity-scan-state
+  cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -25,6 +30,33 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+      - name: Restore scan database
+        id: database
+        uses: actions/cache/restore@v4
+        with:
+          path: earn_radar.db
+          key: scan-db-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            scan-db-v1-${{ github.ref_name }}-
+
+      - name: Report restored state
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import sqlite3
+          path = Path('earn_radar.db')
+          if path.exists():
+              with sqlite3.connect(path) as conn:
+                  result = conn.execute('PRAGMA integrity_check').fetchone()[0]
+                  if result != 'ok':
+                      raise SystemExit('Restored database failed integrity check')
+                  rows = conn.execute('SELECT COUNT(*) FROM opportunities').fetchone()[0]
+                  notified = conn.execute('SELECT COUNT(*) FROM opportunities WHERE notified_at IS NOT NULL').fetchone()[0]
+                  print(f'Restored DB: {rows} opportunities, {notified} already notified')
+          else:
+              print('No cached DB: starting a new scan history')
+          PY
 
       - name: Enable Telegram notifications
         run: |
@@ -41,9 +73,17 @@ jobs:
           PY
 
       - name: Scan opportunities
+        id: scan
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: earn-radar scan --config "$RUNNER_TEMP/scan-config.yaml"
+
+      - name: Persist scan database
+        if: ${{ always() && steps.scan.outcome != 'skipped' && steps.scan.outcome != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: earn_radar.db
+          key: scan-db-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}

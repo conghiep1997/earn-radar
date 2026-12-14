@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -78,12 +80,40 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             """,
         ],
     ),
+    (
+        4,
+        "add_qualification",
+        [
+            "ALTER TABLE opportunities ADD COLUMN category TEXT NOT NULL DEFAULT 'review_needed'",
+            "ALTER TABLE opportunities ADD COLUMN qualification_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE opportunities ADD COLUMN canonical_url TEXT NOT NULL DEFAULT ''",
+            "DROP INDEX IF EXISTS idx_opportunities_kind_score",
+            "DROP INDEX IF EXISTS idx_opportunities_unnotified",
+            "CREATE INDEX IF NOT EXISTS idx_opportunities_category ON opportunities (category, notified_at, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_opportunities_canonical_url ON opportunities (canonical_url)",
+        ],
+    ),
 ]
+
+_BASE_FIELDS = {
+    "id", "source", "external_id", "kind", "title", "url", "repo_or_company", "language",
+    "reward_usd", "hourly_usd", "competition_count", "created_at", "raw_json", "status", "priority_score",
+    "category",
+}
+
+
+def _canonical_url(url: str) -> str:
+    match = re.fullmatch(r"https://github\.com/([^/?#]+)/([^/?#]+)/issues/(\d+)/?(?:[?#].*)?", url, re.I)
+    if match:
+        return f"https://github.com/{match[1].lower()}/{match[2].lower()}/issues/{int(match[3])}"
+    return ""
 
 
 def _row_to_opportunity(row: sqlite3.Row) -> Opportunity:
     """Convert a SQLite row from opportunities into an Opportunity model."""
+    qualification = json.loads(row["qualification_json"])
     return Opportunity(
+        **{key: value for key, value in qualification.items() if key not in _BASE_FIELDS},
         id=row["id"],
         source=row["source"],
         external_id=row["external_id"],
@@ -99,6 +129,7 @@ def _row_to_opportunity(row: sqlite3.Row) -> Opportunity:
         raw_json=row["raw_json"],
         status=row["status"],
         priority_score=row["priority_score"],
+        category=row["category"],
     )
 
 
@@ -144,6 +175,10 @@ class Database:
                     continue
                 for stmt in statements:
                     conn.execute(stmt)
+                if version == 4:
+                    for row in conn.execute('SELECT id, url FROM opportunities').fetchall():
+                        conn.execute('UPDATE opportunities SET canonical_url = ? WHERE id = ?',
+                                     (_canonical_url(row['url']), row['id']))
                 conn.execute(
                     "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
                     (version, name),
@@ -158,6 +193,10 @@ class Database:
         updated = 0
         with self.session() as conn:
             for item in items:
+                canonical_url = _canonical_url(item.url)
+                qualification_json = json.dumps(
+                    item.model_dump(mode="json", exclude=_BASE_FIELDS), ensure_ascii=False,
+                )
                 existing = conn.execute(
                     "SELECT id FROM opportunities WHERE source = ? AND external_id = ?",
                     (item.source, item.external_id),
@@ -168,9 +207,10 @@ class Database:
                     INSERT INTO opportunities (
                         source, external_id, kind, title, url, repo_or_company,
                         language, reward_usd, hourly_usd, competition_count,
-                        created_at, raw_json, status, priority_score
+                        created_at, raw_json, status, priority_score,
+                        category, qualification_json, canonical_url
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source, external_id) DO UPDATE SET
                         title = excluded.title,
                         url = excluded.url,
@@ -181,6 +221,9 @@ class Database:
                         competition_count = excluded.competition_count,
                         raw_json = excluded.raw_json,
                         priority_score = excluded.priority_score,
+                        category = excluded.category,
+                        qualification_json = excluded.qualification_json,
+                        canonical_url = excluded.canonical_url,
                         fetched_at = datetime('now')
                     """,
                     (
@@ -198,8 +241,29 @@ class Database:
                         item.raw_json,
                         item.status,
                         item.priority_score,
+                        item.category,
+                        qualification_json,
+                        canonical_url,
                     ),
                 )
+                if canonical_url:
+                    rows = conn.execute("SELECT * FROM opportunities WHERE canonical_url = ? ORDER BY id", (canonical_url,)).fetchall()
+                    def original(row):
+                        try:
+                            payload = json.loads(row['raw_json'])
+                        except (ValueError, TypeError):
+                            return False
+                        return isinstance(payload, dict) and _canonical_url(str(payload.get('html_url', ''))) == canonical_url
+                    primary = next((row for row in rows if original(row)), rows[0])
+                    notified = next((row['notified_at'] for row in rows if row['notified_at']), None)
+                    for row in rows:
+                        q = json.loads(row['qualification_json'])
+                        q['duplicate_of'] = None if row['id'] == primary['id'] else canonical_url
+                        # Restore original's incoming category; keep all mirrors out of action_now.
+                        category = item.category if row['id'] == primary['id'] and row['source'] == item.source and row['external_id'] == item.external_id else row['category']
+                        if row['id'] != primary['id']:
+                            category = 'review_needed'
+                        conn.execute("UPDATE opportunities SET qualification_json=?, category=?, notified_at=COALESCE(notified_at, ?) WHERE id=?", (json.dumps(q), category, notified, row['id']))
                 if existing is None:
                     inserted += 1
                 else:
@@ -211,34 +275,52 @@ class Database:
         kind: str | None = None,
         status: str | None = None,
         limit: int = 20,
+        category: str | None = "action_now",
+        show_hidden: bool = False,
     ) -> list[Opportunity]:
         query = "SELECT * FROM opportunities WHERE 1=1"
         params: list[object] = []
+        if category not in (None, "all", "action_now", "hidden_application", "review_needed", "closed_or_expired"):
+            raise ValueError(f"Invalid category '{category}'")
+        if show_hidden and category == "action_now":
+            query += " AND category IN ('action_now', 'hidden_application')"
+        elif category not in (None, "all"):
+            query += " AND category = ?"
+            params.append(category)
         if kind:
             query += " AND kind = ?"
             params.append(kind)
         if status:
             query += " AND status = ?"
             params.append(status)
-        query += " ORDER BY priority_score DESC, created_at DESC LIMIT ?"
+        query += " ORDER BY julianday(created_at) DESC, COALESCE(reward_usd, hourly_usd, 0) DESC, id ASC LIMIT ?"
         params.append(limit)
 
         with self.session() as conn:
             rows = conn.execute(query, params).fetchall()
         return [_row_to_opportunity(row) for row in rows]
 
-    def get_unnotified_opportunities(self, min_score: float) -> list[Opportunity]:
-        """Return opportunities not yet notified whose priority_score >= min_score."""
+    def get_unnotified_opportunities(self) -> list[Opportunity]:
+        """Return actionable, nonduplicate opportunities not yet notified."""
         with self.session() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM opportunities
-                WHERE notified_at IS NULL AND priority_score >= ?
-                ORDER BY priority_score DESC, created_at DESC
+                WHERE notified_at IS NULL AND category = 'action_now'
+                    AND json_extract(qualification_json, '$.duplicate_of') IS NULL
+                ORDER BY julianday(created_at) DESC, COALESCE(reward_usd, hourly_usd, 0) DESC, id ASC
                 """,
-                (min_score,),
             ).fetchall()
         return [_row_to_opportunity(row) for row in rows]
+
+    def requalify(self, filters) -> None:
+        from earn_radar.qualification import qualify
+        with self.session() as conn:
+            rows = conn.execute("SELECT * FROM opportunities").fetchall()
+            for row in rows:
+                opp = qualify(_row_to_opportunity(row), filters)
+                payload = json.dumps(opp.model_dump(mode="json", exclude=_BASE_FIELDS), ensure_ascii=False)
+                conn.execute("UPDATE opportunities SET category = ?, qualification_json = ? WHERE id = ?", (opp.category, payload, opp.id))
 
     def mark_notified(self, opp_ids: list[int]) -> int:
         """Stamp notified_at on unnotified opportunities matching opp_ids.

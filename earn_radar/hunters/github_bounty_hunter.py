@@ -6,21 +6,14 @@ import json
 import logging
 import os
 import re
-from typing import Any
+from datetime import datetime, timezone
 
 import httpx
 
 from earn_radar.hunters.base import BaseHunter, Opportunity
+from earn_radar.qualification import extract_evidence, parse_reward
 
 logger = logging.getLogger(__name__)
-
-_REWARD_PATTERNS = [
-    re.compile(r"\$\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?)\b"),
-    re.compile(r"\b(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s?\$"),
-    re.compile(r"\b(?:USD|usd)\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?)\b"),
-    re.compile(r"\b(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s?(?:USD|usd)\b"),
-]
-
 
 _SOURCE_URL_RE = re.compile(
     r"(?:Source URL|Original|Enlace|原始链接)[^\n]*?(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+)",
@@ -29,19 +22,8 @@ _SOURCE_URL_RE = re.compile(
 
 
 def parse_reward_usd(text: str) -> float | None:
-    """Extract the first positive USD reward amount from issue title/body/labels."""
-    if not text:
-        return None
-    for pattern in _REWARD_PATTERNS:
-        for match in pattern.finditer(text):
-            raw = match.group(1).replace(",", "")
-            try:
-                val = float(raw)
-                if val > 0:
-                    return val
-            except ValueError:
-                continue
-    return None
+    amount, currency, payout, confirmed = parse_reward(text)
+    return amount if confirmed and payout == "fixed" and currency in {"USD", "USDC", "USDT"} else None
 
 
 def _extract_repo_from_url(repository_url: str, html_url: str) -> str:
@@ -137,8 +119,8 @@ class GitHubBountyHunter(BaseHunter):
                         if isinstance(lbl, dict) and lbl.get("name")
                     ]
                     reward = parse_reward_usd(f"{title}\n{' '.join(label_names)}\n{body}")
-                    repo = _extract_repo_from_url(item.get("repository_url", ""), html_url)
-                    results[ext_id] = Opportunity(
+                    repo = _extract_repo_from_url("" if src_match else item.get("repository_url", ""), html_url)
+                    results[ext_id] = extract_evidence(Opportunity(
                         source=self.source_name,
                         external_id=ext_id,
                         kind="bounty",
@@ -151,8 +133,63 @@ class GitHubBountyHunter(BaseHunter):
                         competition_count=max(0, int(item.get("comments", 0) or 0)),
                         created_at=item.get("created_at") or "",
                         raw_json=json.dumps(item, ensure_ascii=False),
-                    )
+                    ))
+                    # A mirror's OPEN state does not establish the upstream state.
+                    if not src_match and item.get("state") in {"open", "closed"}:
+                        results[ext_id].verified_at = datetime.now(timezone.utc).isoformat()
+                    elif src_match:
+                        results[ext_id].source_state = "unknown"
+                    canonical = html_url.rstrip("/").lower()
+                    previous = next((v for k, v in results.items() if k != ext_id and v.url.rstrip("/").lower() == canonical), None)
+                    if previous:
+                        if not src_match and previous.source_state == "unknown":
+                            previous.duplicate_of = html_url
+                        else:
+                            results[ext_id].duplicate_of = html_url
         finally:
             if self._external_client is None:
                 client.close()
         return list(results.values())
+
+
+_ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/(\d+)/?$")
+
+
+def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = None) -> Opportunity:
+    """Fetch the canonical issue and replace all stale qualification evidence.
+
+    Failure raises ValueError before any prep side effects can occur. Search or
+    mirror metadata is never used as proof that the original issue is open.
+    """
+    match = _ISSUE_URL.fullmatch(opp.url)
+    if not match:
+        raise ValueError("Cannot verify a canonical GitHub issue URL")
+    owner, repo, number = match.groups()
+    own_client = client is None
+    connection = client or httpx.Client(timeout=15.0, follow_redirects=False)
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "earn-radar/0.1.0"}
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        response = connection.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{number}", headers=headers)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get('state') not in {'open', 'closed'} or 'pull_request' in payload:
+            raise ValueError("GitHub issue response is missing a valid issue state")
+        fresh = Opportunity(
+            id=opp.id, source=opp.source, external_id=opp.external_id, kind=opp.kind,
+            title=payload.get('title') or opp.title, url=opp.url,
+            repo_or_company=f"{owner}/{repo}",
+            language=", ".join(label.get('name', '') for label in payload.get('labels', []) if isinstance(label, dict)),
+            created_at=payload.get('created_at') or opp.created_at,
+            raw_json=json.dumps(payload), status=opp.status, duplicate_of=opp.duplicate_of,
+        )
+        result = extract_evidence(fresh)
+        result.verified_at = datetime.now(timezone.utc).isoformat()
+        return result
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        raise ValueError("Unable to verify current GitHub issue terms/state") from exc
+    finally:
+        if own_client:
+            connection.close()

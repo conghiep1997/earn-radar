@@ -1,6 +1,8 @@
 """Unit tests for Typer CLI commands (scan & list)."""
 
 from pathlib import Path
+from datetime import datetime, timezone
+import json
 
 import httpx
 from typer.testing import CliRunner
@@ -10,6 +12,21 @@ from earn_radar.db import Database
 from earn_radar.hunters.base import Opportunity
 
 runner = CliRunner()
+
+
+def actionable(opp: Opportunity) -> Opportunity:
+    opp.raw_json = json.dumps({
+        "state": "open",
+        "body": f"Bounty: ${opp.reward_usd}\nDeliverable: Fix Python bug\nAcceptance: Tests pass and maintainer accepts\nSubmission: Submit pull request\nNo application required. No interview. No upfront costs.",
+    })
+    opp.verified_at = datetime.now(timezone.utc).isoformat()
+    return opp
+
+
+def mock_refresh(opp: Opportunity) -> Opportunity:
+    opp.source_state = "open"
+    opp.verified_at = datetime.now(timezone.utc).isoformat()
+    return opp
 
 
 def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
@@ -35,9 +52,13 @@ def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
         url="https://remoteok.com/1",
         repo_or_company="AutoCo",
         hourly_usd=25.0,
+        raw_json=json.dumps({"description": "Apply now, interview required"}),
         created_at="2026-12-14T00:00:00Z",
     )
 
+    mock_bounty.title = "[bug] Fix Python Typer CLI"
+    actionable(mock_bounty)
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
     monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: [mock_bounty])
     monkeypatch.setattr("earn_radar.cli.RemoteJobHunter.fetch", lambda self: [mock_job])
 
@@ -53,7 +74,11 @@ def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
         app, ["list", "--kind", "bounty", "--limit", "5", "--config", str(cfg_file), "--db", str(db_file)]
     )
     assert res_list.exit_code == 0
-    assert "Fix Typer CLI" in res_list.output
+    assert "Typer CLI" in res_list.output
+    assert "Automation Engineer" not in res_list.output
+    hidden = runner.invoke(app, ["list", "--show-hidden", "--config", str(cfg_file), "--db", str(db_file)])
+    assert hidden.exit_code == 0, hidden.output
+    assert "Automation" in hidden.output
 
 
 def test_cli_missing_explicit_config_exits_nonzero(tmp_path: Path) -> None:
@@ -115,7 +140,6 @@ def test_cli_scan_does_not_renotify_on_repeat_runs(tmp_path: Path, monkeypatch) 
         "  remote_job:\n"
         "    enabled: false\n"
         "notifier:\n"
-        "  min_priority_score: 50.0\n"
         "  telegram_enabled: true\n"
         "  discord_enabled: false\n",
         encoding="utf-8",
@@ -158,10 +182,11 @@ def test_cli_scan_does_not_renotify_on_repeat_runs(tmp_path: Path, monkeypatch) 
         created_at="2026-12-14T00:00:00Z",
     )
 
-    current_opps = [high_bounty, low_bounty]
+    current_opps = [actionable(high_bounty), low_bounty]
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
     monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: list(current_opps))
 
-    # Run 1: notifies only the qualifying high-score opportunity.
+    # Run 1: only the bounty with complete evidence qualifies.
     res1 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res1.exit_code == 0, res1.output
     assert "Inserted: 2 | Updated: 0 | Alerts: 1" in res1.output
@@ -186,7 +211,7 @@ def test_cli_scan_does_not_renotify_on_repeat_runs(tmp_path: Path, monkeypatch) 
         reward_usd=250.0,
         created_at="2026-12-14T00:02:00Z",
     )
-    current_opps.append(new_bounty)
+    current_opps.append(actionable(new_bounty))
     res3 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res3.exit_code == 0, res3.output
     assert "Inserted: 1 | Updated: 2 | Alerts: 1" in res3.output
@@ -206,7 +231,6 @@ def test_cli_scan_retries_failed_notification_without_duplicate_for_succeeded(
         "  remote_job:\n"
         "    enabled: false\n"
         "notifier:\n"
-        "  min_priority_score: 50.0\n"
         "  telegram_enabled: true\n"
         "  discord_enabled: false\n",
         encoding="utf-8",
@@ -254,6 +278,9 @@ def test_cli_scan_retries_failed_notification_without_duplicate_for_succeeded(
         reward_usd=200.0,
         created_at="2026-12-14T00:00:00Z",
     )
+    actionable(opp1)
+    actionable(opp2)
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
     monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: [opp1, opp2])
 
     # Run 1: opp1 succeeds, opp2 fails -> only opp1 marked notified.
