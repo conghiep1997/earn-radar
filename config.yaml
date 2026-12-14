@@ -33,6 +33,6 @@ sources:
     limit_per_provider: 20
 
 notifier:
-  min_priority_score: 80.0
-  telegram_enabled: false
+  min_priority_score: 30.0
+  telegram_enabled: true
   discord_enabled: false
