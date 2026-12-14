@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import math
 from datetime import datetime, timedelta, timezone
 
 from earn_radar.config import FiltersConfig
@@ -23,6 +24,12 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
     lines = text.splitlines()
     labelled = [line for line in lines if re.match(r'\s*(?:[-*]\s*)?(?:\*\*)?(?:reward|bounty|fixed[ -]price|payment|payout|pay|rate|hourly rate)(?:\*\*)?\s*(?::|(?=\$|USD|\d))', line, re.I) and _MONEY.search(line)]
     candidates = labelled or [line for line in lines[:1] if re.match(r"\s*\[\s*(?:\$|USD\b)", line, re.I)]
+    if any(re.search(r'(?<!\d)\.\d|\d[eE][+-]?\d', line) for line in candidates):
+        return None, '', 'unknown', False
+    if any(re.search(r'\b0,\d|\b[A-Za-z][A-Za-z0-9]*\.[A-Za-z0-9]+', line) for line in candidates):
+        return None, '', 'unknown', False
+    if any(re.search(r'(?<!\w)-\s*\d', line) for line in candidates):
+        return None, '', 'unknown', False
     parsed: list[tuple[float, str]] = []
     for line in candidates:
         for match in _MONEY.finditer(line):
@@ -44,13 +51,15 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
     if any(re.search(r'winning|/(?:year|yr)|per (?:year|annum)', line, re.I) for line in candidates):
         return amount, currency, 'unknown', False
     uncertain = any(unit.upper() not in {'USD', 'USDC', 'USDT'} for unit in paid_in) or bool(_UNCERTAIN.search(text)) or bool(re.search(r'only the best|in (?:ETH|BTC|tokens)', text, re.I)) or any(
-        re.search(r'\b(?:no (?:reward|bounty)|(?:points?|sats?|CAD|AUD|EUR|GBP)|in tokens?)\b|\d\s*[-ÃƒÂ¯Ã‚Â¿Ã‚Â½]\s*\d', line, re.I)
+        re.search(r'\b(?:no (?:reward|bounty)|(?:points?|sats?|CAD|AUD|EUR|GBP)|in tokens?)\b|\d\s*[-\u2013\u2014]\s*\d', line, re.I)
         for line in candidates
     ) or any(re.search(r'/month|/week|/day|per (?:month|week|day)|\d+\s*(?:to|[-\u2013\u2014])\s*\$?\d+', line, re.I) for line in candidates)
     payout = 'contest' if uncertain else ('fixed' if currency in {'USD', 'USDC', 'USDT'} else 'token')
+    if payout == 'token' and any(re.search(r'/\s*h\b|/\s*h(?:ou)?r|per hour|hourly', line, re.I) for line in candidates):
+        return amount, currency, 'unknown', False
     if payout == 'fixed' and any(re.search(r'(?:/\s*h(?:ou)?r|per hour)', line, re.I) for line in candidates):
         payout = 'hourly'
-    return amount, currency, payout, not uncertain and len(set(parsed)) == 1 and payout in {'fixed', 'hourly'}
+    return amount, currency, payout, not uncertain and len(set(parsed)) == 1 and currency not in {'POINTS', 'POINT', 'SATS', 'SAT'} and payout in {'fixed', 'hourly', 'token'}
 
 
 def _field(text: str, names: str) -> str:
@@ -74,6 +83,23 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     result.payout_type, result.reward_confirmed = payout, confirmed
     result.reward_usd = amount if confirmed and payout == 'fixed' and currency in {'USD', 'USDC', 'USDT'} else None
     result.hourly_usd = amount if confirmed and payout == 'hourly' else None
+    result.token_network = _field(body, r'token network|asset platform|network')
+    result.token_contract = _field(body, r'token contract|contract address|contract')
+    networks = re.findall(r'^\s*(?:[-*]\s*)?(?:\*\*)?(?:token network|asset platform|network)(?:\*\*)?\s*:\s*(.+)$', body, re.I | re.M)
+    if len({n.strip().lower() for n in networks}) > 1 or re.search(r'\btestnet\b|\bsepolia\b|\bdevnet\b', text, re.I):
+        result.reward_confirmed = False
+    if result.token_contract and result.payout_type == 'fixed':
+        result.payout_type = 'token'
+        result.reward_usd = None
+    if result.currency in {'USDC', 'USDT'} and result.token_network.lower() not in {'', 'ethereum', 'base', 'solana', 'tron', 'polygon', 'arbitrum-one', 'optimistic-ethereum', 'binance-smart-chain'}:
+        result.reward_confirmed = False
+    # Source text is never a trusted market quote. Reverify after extraction.
+    result.token_asset_id = ''
+    result.token_price_usd = None
+    result.token_volume_24h_usd = None
+    result.token_price_checked_at = None
+    result.token_price_source = ''
+    result.token_liquidity_verified = False
     result.deliverable = _field(body, r'deliverable|task|scope')
     result.acceptance_criteria = _field(body, r'acceptance criteria|acceptance|definition of done')
     result.submission_method = _field(body, r'submission|submit|how to submit')
@@ -91,6 +117,12 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     fee_text = re.sub(r'\bno (?:upfront (?:costs?|fees?|payment)|fees?|deposit|entry fee)\b', '', text, flags=re.I)
     fee_evidence = re.search(r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|costs? \$|(?:must )?(?:purchase|buy) (?:API )?credits|must (?:deposit|purchase|buy|pay)|requires? (?:a )?(?:deposit|payment|paid API|credits)|on-chain (?:fee|cost)|(?:API|transaction|network) fees?)\b', fee_text, re.I)
     if fee_evidence:
+        result.upfront_cost = True
+    if re.search(r'\bgas (?:is )?required|\bpay (?:for )?gas|\bmust fund\b', fee_text, re.I):
+        result.upfront_cost = True
+    if re.search(r'\bgas fees?\b|\bstake\s+\d|\bsend\b.{0,40}\bfirst\b', fee_text, re.I):
+        result.upfront_cost = True
+    if re.search(r'\bstaking (?:is )?required\b|\bsend\s+\$?\d', fee_text, re.I):
         result.upfront_cost = True
     if re.search(r'\b(?:upfront|application|registration|entry) (?:fees?|costs?|payments?)\b|\bpay\b.{0,35}\bfee\b', fee_text, re.I):
         result.upfront_cost = True
@@ -127,13 +159,35 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
         return result
     if opp.duplicate_of:
         reasons.append('Duplicate canonical issue')
-    if not opp.reward_confirmed or opp.payout_type not in {'fixed', 'hourly'} or opp.currency not in {'USD', 'USDC', 'USDT'}:
-        reasons.append('Payout is not confirmed USD/stablecoin compensation')
+    token = opp.payout_type == 'token'
+    if not opp.reward_confirmed or opp.payout_type not in {'fixed', 'hourly', 'token'}:
+        reasons.append('Payout is not confirmed compensation')
+    if token:
+        from earn_radar.token_market import SUPPORTED_ASSETS, API
+        asset_id = SUPPORTED_ASSETS.get(opp.currency)
+        identity_valid = bool(asset_id and opp.token_asset_id == asset_id and not opp.token_contract
+            and opp.token_network in {'', asset_id}
+            and opp.token_price_source == f'{API}/coins/markets')
+        quote_time = _date(opp.token_price_checked_at)
+        price = opp.token_price_usd
+        volume = opp.token_volume_24h_usd
+        amount = opp.reward_amount
+        valid_numbers = all(v is not None and math.isfinite(v) and v > 0 for v in (price, volume, amount))
+        calculated = amount * price if valid_numbers else None
+        if (not identity_valid or not opp.token_liquidity_verified or not opp.token_asset_id
+                or not opp.token_price_source.startswith('https://api.coingecko.com/api/v3/')
+                or quote_time is None or current - quote_time > timedelta(minutes=15)
+                or quote_time > current + timedelta(minutes=5) or not valid_numbers
+                or volume < max(100000, calculated * 1000)
+                or opp.reward_usd is None or not math.isclose(opp.reward_usd, calculated, rel_tol=1e-9)):
+            reasons.append('Token identity, current USD quote or liquidity unverified')
+    elif opp.currency not in {'USD', 'USDC', 'USDT'}:
+        reasons.append('Currency requires token verification')
     value = opp.hourly_usd if opp.payout_type == 'hourly' else opp.reward_usd
     threshold = filters.min_hourly_usd if opp.payout_type == 'hourly' else filters.min_bounty_usd
     if value is None or value < threshold:
         reasons.append('Missing payout or below minimum')
-    if opp.reward_amount is None or (value is not None and opp.reward_amount != value):
+    if opp.reward_amount is None or (not token and value is not None and opp.reward_amount != value):
         reasons.append('Payout amount is inconsistent')
     haystack = f'{opp.title} {opp.language} {opp.repo_or_company}'.lower()
     if not any(stack.strip().lower() in haystack for stack in filters.target_stacks if stack.strip()):

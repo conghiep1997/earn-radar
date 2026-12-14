@@ -22,6 +22,9 @@ def _format_message(opp: Opportunity) -> str:
     rate = f"{amount:g} {opp.currency}" if amount is not None else "Rate N/A"
     if opp.payout_type == "hourly":
         rate += "/hr"
+    if opp.payout_type == 'token':
+        rate += f' (~${opp.reward_usd:.2f} USD at verification time)'
+        rate += f'\nPrice checked: {opp.token_price_checked_at} | Source: {opp.token_price_source}'
     return (
         f"[earn-radar] {opp.kind.upper()} ({opp.source})\n"
         f"{opp.title}\n"

@@ -43,6 +43,14 @@ class Opportunity(BaseModel):
     verified_at: str | None = None
     classification_reasons: list[str] = Field(default_factory=list)
     duplicate_of: str | None = None
+    token_network: str = ''
+    token_contract: str = ''
+    token_asset_id: str = ''
+    token_price_usd: float | None = None
+    token_volume_24h_usd: float | None = None
+    token_price_checked_at: str | None = None
+    token_price_source: str = ''
+    token_liquidity_verified: bool = False
 
 
 class BaseHunter(ABC):
