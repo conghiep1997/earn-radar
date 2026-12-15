@@ -1,7 +1,7 @@
 import json
 
 from earn_radar.hunters.base import Opportunity
-from earn_radar.scan_report import write_scan_report
+from earn_radar.scan_report import research_leads, write_scan_report
 
 
 def test_report_preserves_rejections_and_compares_changes(tmp_path):
@@ -39,3 +39,20 @@ def test_below_threshold_and_unverified_tokens_are_not_paid_leads(tmp_path):
     opp.reward_usd = 25
     opp.classification_reasons = ['Token identity, current USD quote or liquidity unverified']
     assert not write_scan_report(tmp_path / 'scan.json', [opp])['candidates'][0]['research_lead']
+
+
+def test_verified_action_does_not_count_as_research_lead(tmp_path):
+    opp = Opportunity(source='github_bounty', external_id='1', kind='bounty', title='Python fix',
+                      url='https://github.com/a/b/issues/1', created_at='', reward_usd=20,
+                      reward_confirmed=True, source_state='open', upfront_cost=False, category='action_now')
+    report = write_scan_report(tmp_path / 'scan.json', [opp])
+    assert not report['candidates'][0]['research_lead']
+
+
+def test_display_deduplicates_github_and_devpool_review_leads():
+    github = {'source': 'github_bounty', 'url': 'https://github.com/acme/tools/issues/1',
+              'category': 'review_needed', 'research_lead': True}
+    devpool = {**github, 'source': 'devpool', 'url': 'https://github.com/Acme/Tools/issues/1/'}
+    assert research_leads([github, devpool]) == [github]
+    ready = {**github, 'category': 'action_now', 'research_lead': False}
+    assert research_leads([devpool, ready]) == []

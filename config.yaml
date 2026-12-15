@@ -43,6 +43,9 @@ filters:
   min_bounty_usd: 1.0
 
 sources:
+  devpool:
+    enabled: true
+    limit: 20
   gitpay:
     enabled: true
     payout_ready: false
@@ -55,11 +58,15 @@ sources:
     per_page: 50
     max_pages: 2
     queries:
+      - 'bounty in:title language:Python -linked:pr'
+      - 'bounty in:title language:TypeScript -linked:pr'
+      - 'bounty in:title language:JavaScript -linked:pr'
       - 'bounty python in:title,body'
       - 'bounty typescript in:title,body'
       - 'bounty n8n in:title,body'
-      - 'bounty USD (react OR node OR backend OR frontend) in:title,body'
-      - 'bounty USDT (python OR typescript OR n8n) in:title,body'
+      - 'bounty USD in:title,body language:TypeScript -linked:pr'
+      - 'bounty USDC in:title,body language:TypeScript -linked:pr'
+      - 'bounty USDT in:title,body language:Python -linked:pr'
       - '"algora.io" in:body'
       - '"opire.dev" in:body'
   opire_board:

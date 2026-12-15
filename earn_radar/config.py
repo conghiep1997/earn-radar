@@ -58,7 +58,13 @@ class GitpaySourceConfig(BaseModel):
     max_pages: int = Field(default=1, ge=1, le=5)
 
 
+class DevPoolSourceConfig(BaseModel):
+    enabled: bool = False
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class SourcesConfig(BaseModel):
+    devpool: DevPoolSourceConfig = Field(default_factory=DevPoolSourceConfig)
     gitpay: GitpaySourceConfig = Field(default_factory=GitpaySourceConfig)
     github_bounty: GitHubBountySourceConfig = Field(default_factory=GitHubBountySourceConfig)
     opire_board: OpireBoardSourceConfig = Field(default_factory=OpireBoardSourceConfig)

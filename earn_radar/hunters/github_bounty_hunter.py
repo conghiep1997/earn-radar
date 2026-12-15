@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Iterator
 from datetime import datetime, timezone
 
 import httpx
@@ -84,49 +85,67 @@ class GitHubBountyHunter(BaseHunter):
             for fragment in fragments if fragment.strip()
         ))
 
-    def _fetch_query(self, client: httpx.Client, query: str) -> list[dict]:
-        items: list[dict] = []
+    def _warn(self, message: str) -> None:
+        logger.warning(message)
+        self.errors.append(message)
+
+    def _fetch_page(self, client: httpx.Client, query: str, page: int) -> tuple[list[dict], bool]:
+        context = f"GitHub search '{query}' page {page}"
+        try:
+            resp = client.get(
+                self.SEARCH_URL,
+                params={"q": query, "sort": "updated", "order": "desc",
+                        "per_page": self.per_page, "page": page},
+                headers=self._headers(),
+            )
+            if resp.status_code != 200:
+                self._rate_limited = resp.status_code in {403, 429}
+                raise ValueError(f"HTTP {resp.status_code}")
+            data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise ValueError("malformed search response")
+        except (httpx.HTTPError, ValueError) as exc:
+            self._warn(f"{context} failed: {exc}")
+            return [], False
+
+        batch = data["items"]
+        items = [item for item in batch if (
+            isinstance(item, dict)
+            and isinstance(item.get("title"), str)
+            and isinstance(item.get("html_url"), str)
+            and isinstance(item.get("body") or "", str)
+            and isinstance(item.get("repository_url") or "", str)
+            and isinstance(item.get("created_at") or "", str)
+            and isinstance(item.get("state", ""), str)
+            and isinstance(item.get("labels", []), list)
+            and type(item.get("comments", 0)) is int
+        )]
+        if len(items) < len(batch):
+            # Preserve usable rows and use the original page length for pagination.
+            self._warn(f"{context} skipped {len(batch) - len(items)} malformed search items")
+        if data.get("incomplete_results") is True:
+            self._warn(f"{context} returned incomplete results")
+            return items, False
+        total = data.get("total_count")
+        more = bool(items) and len(batch) >= self.per_page and (
+            not isinstance(total, int) or total > page * self.per_page
+        )
+        return items, more
+
+    def _search_items(self, client: httpx.Client) -> Iterator[dict]:
+        queries = self._search_queries()
         for page in range(1, self.max_pages + 1):
-            try:
-                resp = client.get(
-                    self.SEARCH_URL,
-                    params={"q": query, "sort": "updated", "order": "desc",
-                            "per_page": self.per_page, "page": page},
-                    headers=self._headers(),
-                )
-                if resp.status_code != 200:
-                    if resp.status_code in {403, 429}:
-                        self._rate_limited = True
-                    raise ValueError(f"HTTP {resp.status_code}")
-                data = resp.json()
-                if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-                    raise ValueError("malformed search response")
-                batch = data["items"]
-                if any(
-                    not isinstance(item, dict)
-                    or not isinstance(item.get("title"), str)
-                    or not isinstance(item.get("html_url"), str)
-                    or not isinstance(item.get("body") or "", str)
-                    for item in batch
-                ):
-                    raise ValueError("malformed search items")
-            except (httpx.HTTPError, ValueError) as exc:
-                msg = f"GitHub search '{query}' page {page} failed: {exc}"
-                logger.warning(msg)
-                self.errors.append(msg)
+            next_queries = []
+            for query in queries:
+                batch, more = self._fetch_page(client, query, page)
+                yield from batch
+                if self._rate_limited:
+                    return
+                if more:
+                    next_queries.append(query)
+            if not next_queries:
                 break
-            items.extend(batch)
-            if data.get("incomplete_results") is True:
-                msg = f"GitHub search '{query}' page {page} returned incomplete results"
-                logger.warning(msg)
-                self.errors.append(msg)
-                break
-            if len(batch) < self.per_page:
-                break
-            total = data.get("total_count")
-            if isinstance(total, int) and total <= page * self.per_page:
-                break
-        return items
+            queries = next_queries
 
     def fetch(self) -> list[Opportunity]:
         results: dict[str, Opportunity] = {}
@@ -134,62 +153,57 @@ class GitHubBountyHunter(BaseHunter):
         self._rate_limited = False
         client = self._external_client or httpx.Client(timeout=15.0, follow_redirects=True)
         try:
-            for query in self._search_queries():
-                for item in self._fetch_query(client, query):
-                    if not isinstance(item, dict):
-                        continue
-                    if "pull_request" in item or item.get("state") == "closed":
-                        continue
-                    ext_id = str(item.get("id") or item.get("html_url") or "").strip()
-                    title = (item.get("title") or "").strip()
-                    html_url = (item.get("html_url") or "").strip()
-                    if not ext_id or not title or not html_url or ext_id in results:
-                        continue
-                    body = item.get("body") or ""
-                    src_match = _SOURCE_URL_RE.search(body)
-                    if src_match:
-                        html_url = src_match.group(1).strip()
-                    raw_labels = item.get("labels") or []
-                    if any(
-                        str(label.get("name", "") if isinstance(label, dict) else label).strip().casefold() == "paid"
-                        for label in raw_labels
-                    ):
-                        continue
-                    label_names = [
-                        lbl.get("name", "")
-                        for lbl in raw_labels
-                        if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl.get("name")
-                    ]
-                    reward = parse_reward_usd(f"{title}\n{' '.join(label_names)}\n{body}")
-                    repo = _extract_repo_from_url("" if src_match else item.get("repository_url", ""), html_url)
-                    results[ext_id] = extract_evidence(Opportunity(
-                        source=self.source_name,
-                        external_id=ext_id,
-                        kind="bounty",
-                        title=title,
-                        url=html_url,
-                        repo_or_company=repo,
-                        language=", ".join(label_names[:5]),
-                        reward_usd=reward,
-                        hourly_usd=None,
-                        competition_count=max(0, int(item.get("comments", 0) or 0)),
-                        created_at=item.get("created_at") or "",
-                        raw_json=json.dumps({key: value for key, value in item.items() if key != 'gitpay'}, ensure_ascii=False),
-                    ))
-                    # A mirror's OPEN state does not establish the upstream state.
-                    if not src_match and item.get("state") in {"open", "closed"}:
-                        results[ext_id].verified_at = datetime.now(timezone.utc).isoformat()
-                    elif src_match:
-                        results[ext_id].source_state = "unknown"
-                    canonical = html_url.rstrip("/").lower()
-                    previous = next((v for k, v in results.items() if k != ext_id and v.url.rstrip("/").lower() == canonical), None)
-                    if previous:
-                        if not src_match and previous.source_state == "unknown":
-                            previous.duplicate_of = html_url
-                        else:
-                            results[ext_id].duplicate_of = html_url
-                if self._rate_limited:
-                    break
+            for item in self._search_items(client):
+                if "pull_request" in item or item.get("state") == "closed":
+                    continue
+                ext_id = str(item.get("id") or item.get("html_url") or "").strip()
+                title = (item.get("title") or "").strip()
+                html_url = (item.get("html_url") or "").strip()
+                if not ext_id or not title or not html_url or ext_id in results:
+                    continue
+                body = item.get("body") or ""
+                src_match = _SOURCE_URL_RE.search(body)
+                if src_match:
+                    html_url = src_match.group(1).strip()
+                raw_labels = item.get("labels") or []
+                if any(
+                    str(label.get("name", "") if isinstance(label, dict) else label).strip().casefold() == "paid"
+                    for label in raw_labels
+                ):
+                    continue
+                label_names = [
+                    lbl.get("name", "")
+                    for lbl in raw_labels
+                    if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl.get("name")
+                ]
+                reward = parse_reward_usd(f"{title}\n{' '.join(label_names)}\n{body}")
+                repo = _extract_repo_from_url("" if src_match else item.get("repository_url", ""), html_url)
+                results[ext_id] = extract_evidence(Opportunity(
+                    source=self.source_name,
+                    external_id=ext_id,
+                    kind="bounty",
+                    title=title,
+                    url=html_url,
+                    repo_or_company=repo,
+                    language=", ".join(label_names[:5]),
+                    reward_usd=reward,
+                    hourly_usd=None,
+                    competition_count=max(0, item.get("comments", 0)),
+                    created_at=item.get("created_at") or "",
+                    raw_json=json.dumps({key: value for key, value in item.items() if key != 'gitpay'}, ensure_ascii=False),
+                ))
+                # A mirror's OPEN state does not establish the upstream state.
+                if not src_match and item.get("state") in {"open", "closed"}:
+                    results[ext_id].verified_at = datetime.now(timezone.utc).isoformat()
+                elif src_match:
+                    results[ext_id].source_state = "unknown"
+                canonical = html_url.rstrip("/").lower()
+                previous = next((v for k, v in results.items() if k != ext_id and v.url.rstrip("/").lower() == canonical), None)
+                if previous:
+                    if not src_match and previous.source_state == "unknown":
+                        previous.duplicate_of = html_url
+                    else:
+                        results[ext_id].duplicate_of = html_url
         finally:
             if self._external_client is None:
                 client.close()

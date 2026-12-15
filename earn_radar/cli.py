@@ -18,6 +18,7 @@ from earn_radar.db import Database
 from earn_radar.executor.bounty_prep import prep_bounty
 from earn_radar.executor.proposal_drafter import draft_proposal
 from earn_radar.hunters.base import Opportunity
+from earn_radar.hunters.devpool_hunter import DevPoolHunter
 from earn_radar.hunters.github_bounty_hunter import (
     GitHubBountyHunter,
     GitHubVerificationError,
@@ -31,7 +32,7 @@ from earn_radar.hunters.gitpay_hunter import GitpayHunter, stored_listing
 from earn_radar.notifier.dispatcher import Notifier
 from earn_radar.qualification import extract_evidence, qualify
 from earn_radar.token_market import verify_token_reward
-from earn_radar.scan_report import write_scan_report
+from earn_radar.scan_report import research_leads, write_scan_report
 
 app = typer.Typer(help="earn-radar: Find paid bounties and remote jobs.")
 console = Console()
@@ -200,15 +201,22 @@ def scan(
         reason for opp in current_candidates if opp.category != "action_now"
         for reason in set(opp.classification_reasons)
     )
+    devpool_leads = []
+    if cfg.sources.devpool.enabled:
+        devpool = DevPoolHunter(filters=cfg.filters, limit=cfg.sources.devpool.limit)
+        devpool_leads = devpool.fetch()
+        console.print(f"Discovered via {devpool.source_name}: {len(devpool_leads)} for manual review")
+        errors.extend(devpool.errors)
     if report_path is None:
         report_path = Path(str(db_path or cfg.database.path) + '.scan.json')
     if isinstance(report_path, Path):
-        report = write_scan_report(report_path, current_candidates)
-        leads = [row for row in report['candidates'] if row['research_lead']]
+        report = write_scan_report(report_path, current_candidates, devpool_leads=devpool_leads)
+        leads = research_leads(report['candidates'])
         console.print(f"Evidence report: {escape(str(report_path))} | New/changed: {report['new_or_changed']} | Unchanged: {report['unchanged']}")
         console.print(f"Paid research leads (verification required): {len(leads)}")
         for row in leads[:10]:
-            console.print(f"  {escape(row['title'])} · {escape(row['url'])}")
+            price = f" · {escape(row['advertised_price'])}" if 'advertised_price' in row else ''
+            console.print(f"  {escape(row['title'])}{price} · {escape(row['url'])}")
             console.print(f"    Verify: {escape('; '.join(row['reasons']))}")
     removed_count = db.prune_non_actionable()
     filtered_count = len(fetched) - kept_count

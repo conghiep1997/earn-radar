@@ -297,3 +297,40 @@ def test_github_discovery_defensively_skips_already_paid_rows():
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         rows = GitHubBountyHunter(labels=['paid', 'bounty'], client=client).fetch()
     assert [row.external_id for row in rows] == ['2']
+
+
+def test_first_pages_have_priority_before_a_rate_limit():
+    calls = []
+
+    def handler(request):
+        query, page = request.url.params['q'], int(request.url.params['page'])
+        calls.append((query.split()[-1], page))
+        if page > 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={'items': [_issue(len(calls))], 'total_count': 2})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=['python', 'typescript', 'javascript'],
+                                    per_page=1, max_pages=2, client=client)
+        rows = hunter.fetch()
+    assert calls == [('python', 1), ('typescript', 1), ('javascript', 1), ('python', 2)]
+    assert [row.external_id for row in rows] == ['1', '2', '3']
+    assert len(hunter.errors) == 1
+
+
+@pytest.mark.parametrize('malformed', [
+    {'comments': 'invalid'}, {'state': []}, {'labels': None}, {'labels': 0},
+])
+def test_malformed_search_row_preserves_valid_rows_and_pagination(malformed):
+    def handler(request):
+        if request.url.params['page'] == '1':
+            bad_row = dict(_issue(1), **malformed)
+            return httpx.Response(200, json={'items': [bad_row, _issue(2)], 'total_count': 3})
+        return httpx.Response(200, json={'items': [_issue(3)], 'total_count': 3})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=['bounty'], per_page=2, client=client)
+        rows = hunter.fetch()
+    assert [row.external_id for row in rows] == ['2', '3']
+    assert len(hunter.errors) == 1
+    assert 'malformed' in hunter.errors[0]

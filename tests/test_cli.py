@@ -42,6 +42,46 @@ def test_funded_command_shows_pool_without_confirmed_payout(monkeypatch) -> None
     assert 'Pool $42.00' in result.output and candidate.url in result.output
 
 
+def test_devpool_scan_reports_priced_leads_without_persisting_or_alerting(tmp_path, monkeypatch) -> None:
+    from earn_radar.hunters.devpool_hunter import DevPoolHunter
+
+    url = 'https://github.com/acme/python/issues/1'
+
+    def handler(request):
+        if request.url.host == 'raw.githubusercontent.com':
+            return httpx.Response(200, json=[{
+                'url': url, 'state': 'open', 'assignees': [], 'labels': ['Price: 100 USD'],
+                'updated_at': '2026-12-01T00:00:00Z',
+            }])
+        assert request.url.path == '/repos/acme/python/issues/1'
+        return httpx.Response(200, json={
+            'state': 'open', 'id': 1, 'title': 'Fix the Python parser', 'assignees': [],
+            'body': 'Fix the Python parser for quoted fields and add regression tests. No upfront costs.',
+            'labels': [{'name': 'Price: 100 USD'}],
+        })
+
+    def notify(self, opportunities):
+        assert opportunities == []
+        return 0
+
+    config = tmp_path / 'scan.yaml'
+    config.write_text('sources:\n  devpool: {enabled: true}\n  github_bounty: {enabled: false}\n'
+                      '  remote_job: {enabled: false}\n', encoding='utf-8')
+    db = tmp_path / 'scan.db'
+    report = tmp_path / 'scan.json'
+    monkeypatch.setattr('earn_radar.cli.Notifier.notify', notify)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr('earn_radar.cli.DevPoolHunter', lambda **kwargs: DevPoolHunter(**kwargs, client=client))
+        result = runner.invoke(app, ['scan', '--config', str(config), '--db', str(db), '--report', str(report)])
+    assert result.exit_code == 0, result.output
+    assert 'Discovered via devpool: 1 for manual review' in result.output
+    assert 'Price: 100 USD' in result.output
+    assert 'Alerts: 0' in result.output
+    assert Database(db).list_opportunities(category='all') == []
+    [row] = json.loads(report.read_text(encoding='utf-8'))['candidates']
+    assert row['research_lead'] and row['url'] == url and row['reward_usd'] is None
+
+
 def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
     db_file = tmp_path / "cli_test.db"
     cfg_file = tmp_path / "config.yaml"
