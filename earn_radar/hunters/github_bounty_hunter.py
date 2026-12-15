@@ -45,7 +45,7 @@ class GitHubBountyHunter(BaseHunter):
 
     source_name = "github_bounty"
     SEARCH_URL = "https://api.github.com/search/issues"
-    RATE_LIMIT_WAIT_BUDGET_SECONDS = 60.0
+    RATE_LIMIT_WAIT_BUDGET_SECONDS = 180.0
 
     def __init__(
         self,
@@ -130,7 +130,9 @@ class GitHubBountyHunter(BaseHunter):
         message = payload.get("message") if isinstance(payload, dict) else None
         return isinstance(message, str) and "rate limit" in message.casefold()
 
-    def _rate_limit_wait_seconds(self, response: httpx.Response) -> float:
+    def _rate_limit_wait_seconds(
+        self, response: httpx.Response, *, minimum_seconds: float = 0.0,
+    ) -> float:
         waits: list[float] = []
         retry_after = response.headers.get("retry-after")
         if retry_after:
@@ -157,7 +159,7 @@ class GitHubBountyHunter(BaseHunter):
                 if delay > 0:
                     waits.append(delay)
 
-        return max(waits) if waits else 60.0
+        return max(minimum_seconds, max(waits, default=60.0))
 
     def _search_queries(self) -> list[str]:
         """Always scope additional search fragments to open issues."""
@@ -177,7 +179,7 @@ class GitHubBountyHunter(BaseHunter):
     def _fetch_page(self, client: httpx.Client, query: str, page: int) -> tuple[list[dict], bool]:
         context = f"GitHub search '{query}' page {page}"
         try:
-            for attempt in range(2):
+            for attempt in range(3):
                 resp = client.get(
                     self.SEARCH_URL,
                     params={"q": query, "sort": "updated", "order": "desc",
@@ -188,8 +190,10 @@ class GitHubBountyHunter(BaseHunter):
                     break
                 if resp.status_code in {403, 429}:
                     self._rate_limited = True
-                    if attempt == 0 and self._is_rate_limit_response(resp):
-                        delay = self._rate_limit_wait_seconds(resp)
+                    if attempt < 2 and self._is_rate_limit_response(resp):
+                        delay = self._rate_limit_wait_seconds(
+                            resp, minimum_seconds=60.0 * (2 ** attempt) if attempt else 0.0,
+                        )
                         remaining_budget = self.RATE_LIMIT_WAIT_BUDGET_SECONDS - self._rate_limit_wait_used
                         if delay <= remaining_budget:
                             logger.warning("GitHub search rate limited; retrying after %.1f seconds", delay)
