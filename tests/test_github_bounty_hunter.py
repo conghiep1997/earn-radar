@@ -530,6 +530,35 @@ def test_rate_limit_wait_budget_is_shared_across_search_pages(monkeypatch, no_se
     assert "per-scan wait budget" in hunter.errors[0]
 
 
+def test_rate_limit_wait_budget_allows_five_cooldowns(monkeypatch, no_search_pacing) -> None:
+    queries = [f"query-{index}" for index in range(1, 7)]
+    calls = []
+    waits = []
+
+    def handler(request):
+        query = request.url.params["q"].split()[-1]
+        calls.append(query)
+        if query == "query-6" or calls.count(query) == 1:
+            return httpx.Response(
+                403,
+                json={"message": "You have exceeded a secondary rate limit."},
+            )
+        return httpx.Response(200, json={"items": []})
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=queries, client=client)
+        assert hunter.fetch() == []
+
+    assert calls == [
+        "query-1", "query-1", "query-2", "query-2", "query-3", "query-3",
+        "query-4", "query-4", "query-5", "query-5", "query-6",
+    ]
+    assert waits == [60.0] * 5
+    assert len(hunter.errors) == 1
+    assert "300s per-scan wait budget" in hunter.errors[0]
+
+
 def test_github_discovery_defensively_skips_already_paid_rows():
     def handler(request):
         assert '-label:"paid"' in request.url.params['q']

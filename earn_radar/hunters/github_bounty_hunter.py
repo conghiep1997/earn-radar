@@ -46,7 +46,7 @@ class GitHubBountyHunter(BaseHunter):
     source_name = "github_bounty"
     SEARCH_URL = "https://api.github.com/search/issues"
     SEARCH_REQUEST_INTERVAL_SECONDS = 2.1
-    RATE_LIMIT_WAIT_BUDGET_SECONDS = 240.0
+    RATE_LIMIT_WAIT_BUDGET_SECONDS = 300.0
 
     def __init__(
         self,
