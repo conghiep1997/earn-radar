@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,8 +23,31 @@ from earn_radar.qualification import qualify
 
 FEED_URL = ('https://raw.githubusercontent.com/devpool-directory/devpool-directory/'
             '__STORAGE__/partner-open-issues.json')
-_ISSUE_URL = re.compile(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*/?')
+_ISSUE_URL = re.compile(
+    r'https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)/?'
+)
 _PRICE = re.compile(r'Price:\s*([0-9]{1,12}(?:\.[0-9]{1,8})?)\s+USD', re.I)
+_CLAIM_COMMAND = re.compile(r'(?im)^\s*/(start|stop)(?:\s|$)')
+_RESTRICTED = re.compile(
+    r'\byou must be (?:a )?core team member\b'
+    r'|\bexternal contributors? (?:are )?not eligible\b'
+    r'|\bcore team only\b'
+    r'|\bonly (?:the )?core team (?:may|can|is eligible)\b'
+    r'|\bonly core team members? (?:are )?eligible\b'
+    r'|\brewards? (?:are )?(?:reserved|restricted) to the core team\b', re.I,
+)
+_COMPLETED = re.compile(
+    r'\bparked\b.{0,250}\balready satisfied\b'
+    r'|\balready satisfied\b.{0,250}\bon its base\b'
+    r'|\bimplemented in (?:a )?(?:pr|pull request)\b'
+    r'|\b(?:mvp|minimum viable product) is ready\b'
+    r'|\b(?:pr|pull request) submitted\b', re.I | re.S,
+)
+_DISQUALIFIED = re.compile(
+    r'@([A-Za-z0-9-]+).{0,80}\byou have shown no activity\b.{0,80}'
+    r'\bhave been disqualified from this task\b', re.I | re.S,
+)
+_DISQUALIFICATION_BOTS = {'ubiquibot[bot]', 'ubiquity-os[bot]', 'ubiquity-os-beta[bot]'}
 _OUT_OF_SCOPE = {
     'No matching target stack',
     'Task description missing',
@@ -51,6 +75,7 @@ class DevPoolHunter:
         self.limit = limit
         self._external_client = client
         self.errors: list[str] = []
+        self._rate_limited = False
 
     def _price_label(self, labels: list) -> str | None:
         prices = [label for label in labels if isinstance(label, str) and label.lower().startswith('price:')]
@@ -60,6 +85,99 @@ class DevPoolHunter:
         if match and Decimal(match[1]) >= Decimal(str(self.filters.min_bounty_usd)):
             return prices[0]
         return None
+
+    def _comments_allow_listing(
+        self, client: httpx.Client, url: str, issue_body: str = '', expected_comments: int | None = None,
+    ) -> bool | None:
+        """Return None when GitHub evidence is incomplete; fail closed in that case."""
+        if _RESTRICTED.search(issue_body) or _COMPLETED.search(issue_body):
+            return False
+        match = _ISSUE_URL.fullmatch(url)
+        if match is None:
+            return None
+        owner, repo, number = match.groups()
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'earn-radar/0.1.0'}
+        if token := os.getenv('GITHUB_TOKEN', '').strip():
+            headers['Authorization'] = f'Bearer {token}'
+
+        comments: list[dict] = []
+        page = 1
+        while page <= 10:
+            try:
+                response = client.get(
+                    f'https://api.github.com/repos/{owner}/{repo}/issues/{number}/comments',
+                    headers=headers,
+                    params={'per_page': 100, 'page': page},
+                    follow_redirects=False,
+                )
+                response.raise_for_status()
+                batch = response.json()
+            except httpx.HTTPStatusError as exc:
+                self.errors.append(f'DevPool issue eligibility could not be verified (HTTP {exc.response.status_code}): {url}')
+                self._rate_limited = exc.response.status_code in {403, 429}
+                return None
+            except (httpx.RequestError, ValueError):
+                self.errors.append(f'DevPool issue eligibility could not be verified (comments unavailable): {url}')
+                return None
+            if not isinstance(batch, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get('body'), str)
+                or not isinstance(row.get('created_at'), str) for row in batch
+            ):
+                self.errors.append(f'DevPool issue eligibility could not be verified (malformed comments): {url}')
+                return None
+            comments.extend(batch)
+            has_next = 'next' in response.links
+            needs_next_page = has_next or (expected_comments is None and len(batch) == 100)
+            if expected_comments is not None and len(comments) < expected_comments:
+                needs_next_page = True
+            if needs_next_page:
+                if not batch:
+                    self.errors.append(f'DevPool issue eligibility could not be verified (incomplete comment history): {url}')
+                    return None
+                page += 1
+                continue
+            break
+        else:
+            self.errors.append(f'DevPool issue eligibility could not be verified (comment history exceeds 1000): {url}')
+            return None
+        if expected_comments is not None and len(comments) < expected_comments:
+            self.errors.append(f'DevPool issue eligibility could not be verified (incomplete comment history): {url}')
+            return None
+
+        events = []
+        for index, comment in enumerate(comments):
+            try:
+                created_at = datetime.fromisoformat(comment['created_at'].replace('Z', '+00:00'))
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                self.errors.append(f'DevPool issue eligibility could not be verified (invalid comment timestamp): {url}')
+                return None
+            body = comment['body']
+            if _RESTRICTED.search(body) or _COMPLETED.search(body):
+                return False
+            user = comment.get('user')
+            login = user.get('login') if isinstance(user, dict) else None
+            for command in _CLAIM_COMMAND.finditer(body):
+                action = command.group(1).casefold()
+                if not isinstance(login, str):
+                    if action == 'start':
+                        # Without the author we cannot safely pair a later release command.
+                        events.append((created_at, index, None, 'start'))
+                    continue
+                events.append((created_at, index, login.casefold(), action))
+            for disqualification in _DISQUALIFIED.finditer(body):
+                if isinstance(login, str) and login.casefold() in _DISQUALIFICATION_BOTS:
+                    events.append((created_at, index, disqualification.group(1).casefold(), 'disqualified'))
+
+        active_claimants: set[str | None] = set()
+        events.sort(key=lambda item: (item[0], item[1]))
+        for _, _, claimant, action in events:
+            if action == 'start':
+                active_claimants.add(claimant)
+            elif action in {'stop', 'disqualified'} and claimant is not None:
+                active_claimants.discard(claimant)
+        return not active_claimants
 
     def _candidate_urls(self, client: httpx.Client) -> list[str]:
         response = client.get(FEED_URL, follow_redirects=False)
@@ -96,6 +214,7 @@ class DevPoolHunter:
 
     def fetch(self) -> list[DevPoolLead]:
         self.errors.clear()
+        self._rate_limited = False
         client = self._external_client or httpx.Client(timeout=15, follow_redirects=False)
         try:
             try:
@@ -134,6 +253,14 @@ class DevPoolHunter:
                 checked = qualify(fresh, self.filters)
                 if (checked.upfront_cost is True or checked.category in {'closed_or_expired', 'hidden_application'}
                         or _OUT_OF_SCOPE.intersection(checked.classification_reasons)):
+                    continue
+                issue_body = payload.get('body') if isinstance(payload.get('body'), str) else ''
+                comment_count = payload.get('comments')
+                if type(comment_count) is not int or comment_count < 0:
+                    comment_count = None
+                if self._comments_allow_listing(client, fresh.url, issue_body, comment_count) is not True:
+                    if self._rate_limited:
+                        break
                     continue
                 reasons = ['DevPool reward asset, liquidity and payout eligibility require verification']
                 if checked.upfront_cost is None:

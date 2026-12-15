@@ -55,6 +55,8 @@ def test_devpool_scan_reports_priced_leads_without_persisting_or_alerting(tmp_pa
                 'state': 'open', 'assignees': [], 'labels': ['Price: 100 USD'],
                 'updated_at': '2026-12-01T00:00:00Z',
             }])
+        if request.url.path.endswith('/comments'):
+            return httpx.Response(200, json=[])
         assert request.url.path == '/repos/acme/python/issues/1'
         return httpx.Response(200, json={
             'state': 'open', 'id': 1, 'title': 'Fix the Python parser', 'assignees': [],
