@@ -22,7 +22,7 @@ class FiltersConfig(BaseModel):
 
 class GitHubBountySourceConfig(BaseModel):
     enabled: bool = True
-    labels: list[str] = Field(default_factory=lambda: ["bounty", "paid", "reward"])
+    labels: list[str] = Field(default_factory=lambda: ["bounty", "reward"])
     per_page: int = Field(default=50, ge=1, le=100)
     max_pages: int = Field(default=2, ge=1, le=10)
     queries: list[str] = Field(default_factory=list, max_length=20)

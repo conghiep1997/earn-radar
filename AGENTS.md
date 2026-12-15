@@ -1,7 +1,7 @@
 # AGENTS.md — Orchestration & Quality Standards (`earn-radar`)
 
 ## 1. Core Principles
-- **Spec-First (`superpowers`):** Always create a concise plan before writing production code.
+- **Spec-First (`superpowers`):** Always create a concise plan before writing production code. Whenever you create a plan, including for a plan-only request, read the `superpowers` skill and follow its Writing Plans workflow before drafting the plan.
 - **Never Trust Unverified Output:** Every implementation must pass unit/integration tests (`pytest`, `npm test`, `node --test`) and an independent higher-tier model (`pro`) review/audit before reporting done.
 - **Final Deliverables Only:** Always deliver complete, ready-to-use outputs (no rough drafts or placeholders).
 

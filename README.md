@@ -15,6 +15,7 @@ earn-radar list --kind bounty --limit 10
 
 - `earn-radar scan` — Fetch sources, classify opportunities, store them idempotently, and alert only for confirmed actionable work.
 - `earn-radar list` — Show actionable work by default. Use `--category review_needed`, `--category closed_or_expired`, `--category all`, or `--show-hidden` to inspect other groups.
+- `earn-radar funded` — Check open IssueHunt tasks for manual review. Shows the published funding pool and GitHub link. Skips archived, disabled or private repositories and tasks with a known upfront cost.
 - Qualification requires confirmed bounty payout of at least $1 or hourly pay of at least $5/hour, a matching configured target stack, explicit deliverable, acceptance and submission terms, verified open status, and clear evidence of no upfront cost.
 - Job feeds count only explicit hourly pay; for a stated range, the lower rate is used. Annual or ambiguous salaries do not qualify as hourly pay. The `remote_job` source is disabled in `config.yaml`; when enabled, listings with required or unknown application/interview steps stay in `hidden_application`.
 - `earn-radar prep-bounty <id>` — Create a workspace, shallow-clone the target repo, and generate `ACTION_PLAN.md`.
@@ -27,7 +28,7 @@ earn-radar list --kind bounty --limit 10
 
 The repository's `config.yaml` enables Gitpay discovery. Configurations without a Gitpay section leave it disabled. The Explore adapter checks listing details and the canonical GitHub issue independently. Funding requires matching USD settlements, and the alert threshold applies to the contributor's documented 92% share. `sources.gitpay.payout_ready` defaults to `false`, which blocks Gitpay-backed alerts and workspace preparation. Set it only after confirming an active, usable payout method for the account. Gitpay-linked tasks are checked again before alerting and preparing a workspace.
 
-`config.yaml` enables GitHub issue search, Opire's public bounty board, and IssueHunt's funded-issue board. GitHub searches include Python, TypeScript and n8n bounty text, USD/stablecoin payouts, Algora/Opire references, and the bounty/paid/reward labels. Text queries run before broad labels. Results are ordered by recent updates so older tasks with renewed activity can be discovered. Provider names or labels alone do not establish funding or eligibility.
+`config.yaml` enables GitHub issue search, Opire's public bounty board, and IssueHunt's funded-issue board. GitHub searches include Python, TypeScript and n8n bounty text, USD/stablecoin payouts, Algora/Opire references, and bounty and reward labels. Search excludes issues with the `paid` label. Text queries run before broad labels. Results are ordered by recent updates so older tasks with renewed activity can be discovered. Provider names or labels alone do not establish funding or eligibility. Scan output reports the most common rejection reasons. A candidate can count toward multiple reasons.
 
 Each GitHub query fetches up to `per_page × max_pages` rows (default 50 × 2), bounded by GitHub's 1,000-result search cap. Duplicate issue IDs across queries/pages are merged. HTTP 403/429 stops further search requests for that scan and reports a partial result instead of hammering the API. Authentication via `GITHUB_TOKEN` is recommended; GitHub rate limits still apply.
 

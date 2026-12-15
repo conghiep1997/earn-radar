@@ -31,6 +31,17 @@ def mock_refresh(opp: Opportunity) -> Opportunity:
     return opp
 
 
+def test_funded_command_shows_pool_without_confirmed_payout(monkeypatch) -> None:
+    candidate = Opportunity(
+        source='github_bounty', external_id='101', kind='bounty', title='Fix frontend export',
+        url='https://github.com/acme/app/issues/1', created_at='', funding_pool_usd=42,
+    )
+    monkeypatch.setattr('earn_radar.cli.IssueHuntHunter.fetch_funded_candidates', lambda self: [candidate])
+    result = runner.invoke(app, ['funded'])
+    assert result.exit_code == 0, result.output
+    assert 'Pool $42.00' in result.output and candidate.url in result.output
+
+
 def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
     db_file = tmp_path / "cli_test.db"
     cfg_file = tmp_path / "config.yaml"
@@ -67,6 +78,8 @@ def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
     res_scan = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res_scan.exit_code == 0
     assert "Eligible: 1 | Filtered: 1 | Removed: 1" in res_scan.output
+    assert 'Top rejection reasons (counts may overlap):' in res_scan.output
+    assert '1 · Recruitment/application/interview workflow' in res_scan.output
 
     res_scan2 = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert res_scan2.exit_code == 0

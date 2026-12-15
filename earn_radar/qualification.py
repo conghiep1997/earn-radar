@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from earn_radar.config import FiltersConfig
 from earn_radar.hunters.base import Opportunity
 
-_MONEY = re.compile(r"(?:(?P<prefix>\$|USD)\s*(?P<a>\d+(?:,\d{3})*(?:\.\d+)?)(?P<scale>[kKmM])?|(?P<b>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<suffix>USDC|USDT|USD|sats?|points?|[A-Z][A-Z0-9]{1,9})\b|(?P<c>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<dollar>\$))", re.I)
+_MONEY = re.compile(r"(?:(?P<prefix>\$|\bUSD)\s*(?P<a>\d+(?:,\d{3})*(?:\.\d+)?)(?P<scale>[kKmM])?|(?<![\w.])(?P<b>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<suffix>USDC|USDT|USD|sats?|points?|[A-Z][A-Z0-9]{1,9})\b|(?<![\w.])(?P<c>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<dollar>\$))", re.I)
 _CONTEXT = re.compile(r"\b(?:reward|bounty|fixed[ -]price|payment|payout|pay|rate)\b", re.I)
 _UNCERTAIN = re.compile(r"\b(?:prize[ -]pool|hackathon|first place|contest|competition|leaderboard|lottery|up to|winners?|top \d+|not guaranteed|no payment (?:is )?guaranteed|may receive|at our discretion|not (?:a |an )?(?:reward|bounty)|no guaranteed)\b", re.I)
 _NO_UPFRONT_RE = re.compile(
@@ -360,7 +360,7 @@ def qualify(
     threshold = filters.min_hourly_usd if opp.payout_type == 'hourly' else filters.min_bounty_usd
     if value is None or value < threshold:
         reasons.append('Missing payout or below minimum')
-    if opp.reward_amount is None or (not token and value is not None and opp.reward_amount != value):
+    if value is not None and (opp.reward_amount is None or (not token and opp.reward_amount != value)):
         reasons.append('Payout amount is inconsistent')
     body = str(payload.get('body') or payload.get('description') or '') if isinstance(payload, dict) else ''
     github_issue = bool(re.fullmatch(r'https://github\.com/[^/]+/[^/]+/issues/\d+/?', opp.url))

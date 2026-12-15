@@ -154,8 +154,6 @@ def scan(
         cfg.filters, gitpay_allowed=gitpay_allowed,
         gitpay_scan_keys=gitpay_keys,
     )
-    removed_count = db.prune_non_actionable()
-
     notifier = Notifier(
         filters=cfg.filters,
         telegram_enabled=cfg.notifier.telegram_enabled,
@@ -191,12 +189,16 @@ def scan(
     if alerts_sent > 0:
         notified_ids = notifier.notified_ids
         db.mark_notified(notified_ids)
-    removed_count += db.prune_non_actionable()
-    eligible_keys = {
-        (opp.source, opp.external_id)
-        for opp in db.list_opportunities(category="action_now", limit=1000000)
-    }
-    kept_count = sum(key in eligible_keys for key in fetched_keys)
+    current_candidates = [
+        opp for opp in db.list_opportunities(category="all", limit=1000000)
+        if (opp.source, opp.external_id) in fetched_keys
+    ]
+    kept_count = sum(opp.category == "action_now" for opp in current_candidates)
+    rejection_reasons = Counter(
+        reason for opp in current_candidates if opp.category != "action_now"
+        for reason in set(opp.classification_reasons)
+    )
+    removed_count = db.prune_non_actionable()
     filtered_count = len(fetched) - kept_count
     sources_enabled = any((
         cfg.sources.github_bounty.enabled,
@@ -218,10 +220,32 @@ def scan(
 
     for err in errors:
         console.print(f"[yellow]Warning:[/yellow] {escape(err)}")
+    if rejection_reasons:
+        console.print("Top rejection reasons (counts may overlap):")
+        for reason, count in sorted(rejection_reasons.items(), key=lambda item: (-item[1], item[0]))[:8]:
+            console.print(f"  {count} · {escape(reason)}")
     console.print(
         f"[green]Scan complete.[/green] Fetched: {len(fetched)} | Eligible: {kept_count} | "
         f"Filtered: {filtered_count} | Removed: {removed_count} | Alerts: {alerts_sent}"
     )
+
+
+@app.command("funded")
+def list_funded_candidates(
+    config_path: Optional[Path] = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Show open IssueHunt tasks with published funding pools for manual review."""
+    cfg = _load_cfg_or_exit(config_path)
+    hunter = IssueHuntHunter(limit=cfg.sources.issuehunt.limit, min_bounty_usd=cfg.filters.min_bounty_usd)
+    candidates = hunter.fetch_funded_candidates()
+    for candidate in candidates:
+        cost = "Upfront cost unknown" if candidate.upfront_cost is None else "No upfront cost stated"
+        title = candidate.title.encode(console.encoding, errors="replace").decode(console.encoding)
+        console.print(f"[bold]Pool ${candidate.funding_pool_usd:.2f}[/bold] - {escape(title)} - {cost}")
+        console.print(escape(candidate.url))
+    console.print(f"IssueHunt funded candidates for manual review: {len(candidates)}")
+    for error in hunter.errors:
+        console.print(f"[yellow]Warning:[/yellow] {escape(error)}")
 
 
 @app.command("list")

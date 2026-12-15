@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from decimal import Decimal, InvalidOperation
 
@@ -127,6 +128,45 @@ class IssueHuntHunter(BaseHunter):
                     if len(results) >= self.limit:
                         return list(results.values())
             return list(results.values())
+        finally:
+            if self._external_client is None:
+                client.close()
+
+    def fetch_funded_candidates(self) -> list[Opportunity]:
+        """Find public, writable projects with a funded issue for manual review."""
+        candidates = self.fetch()
+        client = self._external_client or httpx.Client(timeout=15.0, follow_redirects=False)
+        headers = {"Accept": "application/vnd.github+json"}
+        if token := os.getenv("GITHUB_TOKEN", "").strip():
+            headers["Authorization"] = f"Bearer {token}"
+        writable: dict[str, bool] = {}
+        results = []
+        try:
+            for candidate in candidates:
+                repo = candidate.repo_or_company
+                if candidate.upfront_cost is True or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+                    continue
+                key = repo.casefold()
+                if key not in writable:
+                    writable[key] = False
+                    try:
+                        response = client.get(f"https://api.github.com/repos/{repo}", headers=headers, follow_redirects=False)
+                        response.raise_for_status()
+                        payload = response.json()
+                        writable[key] = isinstance(payload, dict) and all(
+                            payload.get(field) is False for field in ("archived", "disabled", "private")
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        status = exc.response.status_code
+                        if status != 404:
+                            self.errors.append(f"IssueHunt repository {repo} could not be verified (HTTP {status})")
+                        if status in {403, 429}:
+                            break
+                    except (httpx.RequestError, ValueError):
+                        self.errors.append(f"IssueHunt repository {repo} could not be verified")
+                if writable[key]:
+                    results.append(candidate)
+            return results
         finally:
             if self._external_client is None:
                 client.close()

@@ -117,6 +117,29 @@ def test_issuehunt_changed_page_is_reported():
     assert hunter.errors
 
 
+def test_funded_candidates_show_public_pool_and_skip_archived_repositories():
+    def handler(request):
+        if request.url.host == 'oss.issuehunt.io':
+            return httpx.Response(200, text=(
+                _card('acme', 'app', 1, 'Funded frontend fix', 1)
+                + _card('acme', 'legacy', 2, 'Funded legacy fix', 42)
+            ) if request.url.params['page'] == '1' else '')
+        if request.url.path == '/repos/acme/app/issues/1':
+            return httpx.Response(200, json=_issue(101, 'acme', 'app', 1, 'Funded frontend fix'))
+        if request.url.path == '/repos/acme/legacy/issues/2':
+            return httpx.Response(200, json=_issue(102, 'acme', 'legacy', 2, 'Funded legacy fix'))
+        return httpx.Response(200, json={
+            'archived': request.url.path.endswith('/legacy'), 'disabled': False, 'private': False,
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = IssueHuntHunter(client=client)
+        [issue] = hunter.fetch_funded_candidates()
+    assert issue.url == 'https://github.com/acme/app/issues/1'
+    assert issue.funding_pool_usd == 1
+    assert not issue.reward_confirmed
+
+
 def test_issuehunt_reads_pool_from_price_node_not_title_and_deduplicates_urls():
     calls = []
     html = _card('acme', 'python-tool', 8, 'Support $900 invoice', 20)

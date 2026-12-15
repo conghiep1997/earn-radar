@@ -3,6 +3,7 @@
 import httpx
 import pytest
 
+from earn_radar.qualification import parse_reward
 from earn_radar.hunters.github_bounty_hunter import (
     _SOURCE_URL_RE,
     GitHubBountyHunter,
@@ -117,6 +118,7 @@ def test_github_bounty_hunter_unwraps_bounty_plaza_source_url() -> None:
 
 
 def test_reward_parser_context_currency_and_mirror_amounts() -> None:
+    assert parse_reward('BOUNTY: add support for Google Palm2 API in TypeScript') == (None, '', 'unknown', False)
     assert parse_reward_usd("[$925] Python task\nReward: 10 USDC") is None
     assert parse_reward_usd("Reward: 15 USDT") is None
     assert parse_reward_usd("Bounty: 30 points") is None
@@ -206,7 +208,7 @@ def test_text_search_finds_bounty_without_discovery_label() -> None:
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         rows = GitHubBountyHunter(labels=[], queries=['bounty USDC in:title,body'], client=client).fetch()
-    assert seen == ['is:issue is:open bounty USDC in:title,body']
+    assert seen == ['is:issue is:open -label:"paid" bounty USDC in:title,body']
     assert [row.external_id for row in rows] == ['7']
 
 
@@ -223,9 +225,9 @@ def test_failed_query_page_stops_but_other_queries_continue(response) -> None:
     def handler(request):
         query, page = request.url.params['q'], int(request.url.params['page'])
         calls.append((query, page))
-        if 'label:' in query and page == 2:
+        if ' label:"bounty"' in query and page == 2:
             return response
-        if 'label:' in query:
+        if ' label:"bounty"' in query:
             return httpx.Response(200, json={'items': [_issue(1)]})
         return httpx.Response(200, json={'items': [_issue(9)], 'total_count': 1})
 
@@ -283,5 +285,15 @@ def test_rate_limit_aborts_remaining_queries_and_resets_on_next_fetch(status) ->
         assert len(calls) == 1 and len(hunter.errors) == 1
         limited = False
         assert len(hunter.fetch()) == 1
-        assert len(calls) == 4
+        assert len(calls) == 3
         assert not hunter.errors
+
+
+def test_github_discovery_defensively_skips_already_paid_rows():
+    def handler(request):
+        assert '-label:"paid"' in request.url.params['q']
+        return httpx.Response(200, json={'items': [_issue(1, labels=[{'name': 'Paid'}]), _issue(2)]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        rows = GitHubBountyHunter(labels=['paid', 'bounty'], client=client).fetch()
+    assert [row.external_id for row in rows] == ['2']

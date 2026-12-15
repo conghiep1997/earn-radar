@@ -52,7 +52,6 @@ sources:
     enabled: true
     labels:
       - bounty
-      - paid
       - reward
     per_page: 50
     max_pages: 2

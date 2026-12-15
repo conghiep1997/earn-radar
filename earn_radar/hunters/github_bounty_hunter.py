@@ -51,7 +51,7 @@ class GitHubBountyHunter(BaseHunter):
         queries: list[str] | None = None,
         max_pages: int = 2,
     ) -> None:
-        self.labels = ["bounty", "paid", "reward"] if labels is None else labels
+        self.labels = ["bounty", "reward"] if labels is None else labels
         if not 1 <= per_page <= 100 or not 1 <= max_pages <= 10:
             raise ValueError("GitHub per_page must be 1..100 and max_pages must be 1..10")
         self.per_page = per_page
@@ -76,9 +76,11 @@ class GitHubBountyHunter(BaseHunter):
     def _search_queries(self) -> list[str]:
         """Always scope additional search fragments to open issues."""
         # Spend the search budget on targeted discoveries before broad labels.
-        fragments = self.queries + [f'label:"{label}"' for label in self.labels]
+        fragments = self.queries + [
+            f'label:"{label}"' for label in self.labels if label.strip().casefold() != 'paid'
+        ]
         return list(dict.fromkeys(
-            f'is:issue is:open {fragment.strip()}'
+            f'is:issue is:open -label:"paid" {fragment.strip()}'
             for fragment in fragments if fragment.strip()
         ))
 
@@ -148,6 +150,11 @@ class GitHubBountyHunter(BaseHunter):
                     if src_match:
                         html_url = src_match.group(1).strip()
                     raw_labels = item.get("labels") or []
+                    if any(
+                        str(label.get("name", "") if isinstance(label, dict) else label).strip().casefold() == "paid"
+                        for label in raw_labels
+                    ):
+                        continue
                     label_names = [
                         lbl.get("name", "")
                         for lbl in raw_labels
