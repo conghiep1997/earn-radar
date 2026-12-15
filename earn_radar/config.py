@@ -51,7 +51,15 @@ class SuperteamEarnSourceConfig(BaseModel):
     limit: int = Field(default=20, ge=1, le=100)
 
 
+class GitpaySourceConfig(BaseModel):
+    enabled: bool = False
+    payout_ready: bool = False
+    limit: int = Field(default=20, ge=1, le=100)
+    max_pages: int = Field(default=1, ge=1, le=5)
+
+
 class SourcesConfig(BaseModel):
+    gitpay: GitpaySourceConfig = Field(default_factory=GitpaySourceConfig)
     github_bounty: GitHubBountySourceConfig = Field(default_factory=GitHubBountySourceConfig)
     opire_board: OpireBoardSourceConfig = Field(default_factory=OpireBoardSourceConfig)
     issuehunt: IssueHuntSourceConfig = Field(default_factory=IssueHuntSourceConfig)

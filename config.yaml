@@ -16,6 +16,11 @@ filters:
   min_bounty_usd: 5.0
 
 sources:
+  gitpay:
+    enabled: true
+    payout_ready: false
+    limit: 20
+    max_pages: 1
   github_bounty:
     enabled: true
     labels:

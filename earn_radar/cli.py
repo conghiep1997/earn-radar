@@ -27,6 +27,7 @@ from earn_radar.hunters.remote_job_hunter import RemoteJobHunter
 from earn_radar.hunters.opire_board_hunter import OpireBoardHunter
 from earn_radar.hunters.issuehunt_hunter import IssueHuntHunter
 from earn_radar.hunters.superteam_earn_hunter import SuperteamEarnHunter
+from earn_radar.hunters.gitpay_hunter import GitpayHunter, stored_listing
 from earn_radar.notifier.dispatcher import Notifier
 from earn_radar.qualification import extract_evidence, qualify
 from earn_radar.token_market import verify_token_reward
@@ -57,7 +58,8 @@ def scan(
     cfg = _load_cfg_or_exit(config_path)
     db = Database(db_path or cfg.database.path)
     db.migrate()
-    db.requalify(cfg.filters)
+    gitpay_allowed = cfg.sources.gitpay.enabled and cfg.sources.gitpay.payout_ready
+    db.requalify(cfg.filters, gitpay_allowed=gitpay_allowed)
 
     fetched: list[Opportunity] = []
     errors: list[str] = []
@@ -111,13 +113,47 @@ def scan(
         fetched.extend(remote_items)
         errors.extend(rj.errors)
 
+    gitpay_keys: set[tuple[str, str]] = set()
+    gitpay_item_ids: set[int] = set()
+    gitpay_rechecks_limited = False
+    if cfg.sources.gitpay.enabled:
+        gitpay = GitpayHunter(
+            limit=cfg.sources.gitpay.limit, max_pages=cfg.sources.gitpay.max_pages,
+            payout_ready=cfg.sources.gitpay.payout_ready,
+        )
+        gitpay_items = gitpay.fetch()
+        gitpay_rechecks_limited = gitpay.rate_limited
+        gitpay_keys = {(opp.source, opp.external_id) for opp in gitpay_items}
+        gitpay_item_ids = {id(opp) for opp in gitpay_items}
+        console.print(f"Discovered via {gitpay.source_name}: {len(gitpay_items)}")
+        fetched.extend(gitpay_items)
+        errors.extend(gitpay.errors)
+
     # Keep one canonical GitHub record when multiple discovery boards list it.
     unique_fetched: dict[tuple[str, str], Opportunity] = {}
+    gitpay_candidates: dict[tuple[str, str], list[Opportunity]] = {}
     for opportunity in fetched:
-        unique_fetched[(opportunity.source, opportunity.external_id)] = opportunity
-    fetched = list(unique_fetched.values())
-    fetched = [qualify(verify_token_reward(extract_evidence(opp)), cfg.filters) for opp in fetched]
+        key = (opportunity.source, opportunity.external_id)
+        if key in gitpay_keys:
+            gitpay_candidates.setdefault(key, []).append(opportunity)
+        else:
+            unique_fetched[key] = opportunity
+    fetched = [qualify(verify_token_reward(extract_evidence(opp)), cfg.filters) for opp in unique_fetched.values()]
+    # Check each offer independently and prefer a qualifying record for the issue.
+    for candidates in gitpay_candidates.values():
+        qualified = [
+            (qualify(verify_token_reward(extract_evidence(opp)), cfg.filters), id(opp) in gitpay_item_ids)
+            for opp in candidates
+        ]
+        best, _ = max(qualified, key=lambda item: (
+            item[0].category == 'action_now', item[1], item[0].reward_usd or 0, item[0].raw_json,
+        ))
+        fetched.append(best)
     _, _ = db.upsert_opportunities(fetched)
+    db.requalify(
+        cfg.filters, gitpay_allowed=gitpay_allowed,
+        gitpay_scan_keys=gitpay_keys,
+    )
     removed_count = db.prune_non_actionable()
 
     notifier = Notifier(
@@ -130,7 +166,10 @@ def scan(
     for opp in db.get_unnotified_opportunities():
         if (opp.source, opp.external_id) not in fetched_keys:
             continue
+        gitpay_backed = stored_listing(opp) is not None
         try:
+            if gitpay_backed and gitpay_rechecks_limited:
+                raise ValueError('Gitpay verification deferred after rate limit')
             if opp.url.startswith("https://github.com/"):
                 opp = refresh_github_opportunity(opp)
             opp = qualify(verify_token_reward(opp), cfg.filters)
@@ -138,6 +177,8 @@ def scan(
             detail = str(exc)
             if isinstance(exc, GitHubVerificationError) and exc.status_code is not None:
                 detail = f"HTTP {exc.status_code} · {detail}"
+                if gitpay_backed and exc.status_code in {403, 429}:
+                    gitpay_rechecks_limited = True
             errors.append(f"Xác minh task · {detail} · {opp.url}")
             opp.category = "review_needed"
             opp.source_state = "unknown"
@@ -163,6 +204,7 @@ def scan(
         cfg.sources.opire_board.enabled,
         cfg.sources.issuehunt.enabled,
         cfg.sources.superteam_earn.enabled,
+        cfg.sources.gitpay.enabled,
     ))
     if sources_enabled and (not unnotified or errors):
         if notifier.notify_scan_status(
@@ -201,7 +243,7 @@ def list_opportunities(
 
     db = Database(target_db)
     db.migrate()
-    db.requalify(cfg.filters)
+    db.requalify(cfg.filters, gitpay_allowed=cfg.sources.gitpay.enabled and cfg.sources.gitpay.payout_ready)
 
     rows = db.list_opportunities(kind=kind, status=status, limit=limit, category=category, show_hidden=show_hidden)
     if not rows:
@@ -218,6 +260,7 @@ def list_opportunities(
     table.add_column("Category / Reasons", overflow="fold")
 
     for opp in rows:
+        gitpay_listing = stored_listing(opp)
         rate = (
             f"${opp.reward_usd:.0f}"
             if opp.reward_usd is not None
@@ -247,10 +290,12 @@ def list_opportunities(
                 rate = f'{opp.reward_amount:g} {opp.currency}' if opp.reward_amount is not None else opp.currency
                 if opp.reward_usd is not None:
                     rate += f' (~${opp.reward_usd:.2f})'
+        if gitpay_listing is not None and opp.reward_usd is not None:
+            rate = f'${opp.reward_usd:.2f}'
         table.add_row(
             str(opp.id or ""),
             opp.kind,
-            opp.source,
+            'Gitpay' if gitpay_listing is not None else opp.source,
             rate,
             escape(opp.title[:80]),
             opp.status,
@@ -276,7 +321,10 @@ def cmd_prep_bounty(
         console.print(f"[red]Opportunity {opp_id} not found.[/red]")
         raise typer.Exit(code=1)
     try:
-        plan_path = prep_bounty(opp, workspaces_dir=workspaces_dir, clone=not no_clone, filters=cfg.filters)
+        plan_path = prep_bounty(
+            opp, workspaces_dir=workspaces_dir, clone=not no_clone, filters=cfg.filters,
+            gitpay_allowed=cfg.sources.gitpay.enabled and cfg.sources.gitpay.payout_ready,
+        )
     except ValueError as exc:
         console.print(f"[red]Cannot prepare:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1)

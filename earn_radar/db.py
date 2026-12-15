@@ -254,15 +254,18 @@ class Database:
                         pool = prior_q.get("funding_pool_usd") if isinstance(prior_q, dict) else None
                         unresolved_issuehunt = isinstance(incoming_raw.get("issuehunt"), dict) and incoming_raw["issuehunt"].get("share_confirmed") is not True
                         unresolved_superteam = isinstance(incoming_raw.get("superteam_earn"), dict) and incoming_raw["superteam_earn"].get("share_confirmed") is not True
+                        unresolved_pool = unresolved_issuehunt or unresolved_superteam
+                        if isinstance(incoming_raw.get('gitpay'), dict) and item.reward_confirmed:
+                            unresolved_pool = False
                         item = item.model_copy(update={
                             "raw_json": json.dumps(incoming_raw, ensure_ascii=False),
                             "funding_pool_usd": item.funding_pool_usd if item.funding_pool_usd is not None else pool,
-                            **({"category": item.category if item.category in {"closed_or_expired", "hidden_application"} else "review_needed"} if unresolved_issuehunt or unresolved_superteam else {}),
+                            **({"category": item.category if item.category in {"closed_or_expired", "hidden_application"} else "review_needed"} if unresolved_pool else {}),
                             **({"classification_reasons": list(dict.fromkeys([
                                 *(reason for reason in item.classification_reasons if "Confirmed direct task" not in reason),
                                 *( ["IssueHunt funding pool does not confirm an individual payout share"] if unresolved_issuehunt else [] ),
                                 *( ["Superteam Earn bounty is competitive; no individual payout is guaranteed"] if unresolved_superteam else [] ),
-                            ]))} if unresolved_issuehunt or unresolved_superteam else {}),
+                            ]))} if unresolved_pool else {}),
                         })
                 qualification_json = json.dumps(
                     item.model_dump(mode="json", exclude=_BASE_FIELDS), ensure_ascii=False,
@@ -389,12 +392,19 @@ class Database:
             ).fetchall()
         return [_row_to_opportunity(row) for row in rows]
 
-    def requalify(self, filters) -> None:
+    def requalify(self, filters, *, gitpay_allowed=False, gitpay_scan_keys=None) -> None:
+        from earn_radar.hunters.gitpay_hunter import stored_listing
         from earn_radar.qualification import qualify
         with self.session() as conn:
             rows = conn.execute("SELECT * FROM opportunities").fetchall()
             for row in rows:
-                opp = qualify(_row_to_opportunity(row), filters)
+                opp = _row_to_opportunity(row)
+                if gitpay_scan_keys is not None:
+                    if stored_listing(opp) is None or (opp.source, opp.external_id) in gitpay_scan_keys:
+                        continue
+                    # Absence from a paginated or interrupted scan is not a closure.
+                    opp.verified_at = None
+                opp = qualify(opp, filters, gitpay_allowed=gitpay_allowed)
                 payload = json.dumps(opp.model_dump(mode="json", exclude=_BASE_FIELDS), ensure_ascii=False)
                 conn.execute("UPDATE opportunities SET category = ?, qualification_json = ? WHERE id = ?", (opp.category, payload, opp.id))
 

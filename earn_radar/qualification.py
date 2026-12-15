@@ -241,6 +241,17 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     payload_url = str(payload.get('html_url') or '').rstrip('/').lower()
     state = str(payload.get('state') or '').lower()
     result.source_state = state if state in {'open', 'closed'} else 'unknown'
+    if isinstance(gitpay := payload.get('gitpay'), dict):
+        amount = gitpay.get('reward_usd')
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount <= 0:
+            amount = None
+        result.reward_usd = result.reward_amount = amount
+        result.hourly_usd = None
+        result.currency = 'USD'
+        result.payout_type = 'fixed'
+        result.reward_confirmed = amount is not None
+        pr_count = gitpay.get('open_pr_count')
+        result.competition_count = pr_count if type(pr_count) is int and pr_count >= 0 else 0
     if result.verified_at is None and result.source_state == 'open' and not payload_url:
         result.verified_at = datetime.now(timezone.utc).isoformat()
     if payload_url and payload_url != opp.url.rstrip('/').lower():
@@ -256,7 +267,9 @@ def _date(raw: str | None) -> datetime | None:
         return None
 
 
-def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = None) -> Opportunity:
+def qualify(
+    opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = None, gitpay_allowed: bool = True,
+) -> Opportunity:
     result = opp.model_copy(deep=True)
     reasons: list[str] = []
     current = now or datetime.now(timezone.utc)
@@ -285,7 +298,28 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
         return result
     if opp.duplicate_of:
         reasons.append('Duplicate canonical issue')
-    if opp.funding_pool_usd is not None and opp.funding_pool_usd > 0:
+    gitpay = payload.get('gitpay') if isinstance(payload, dict) else None
+    independent_gitpay_payout = isinstance(gitpay, dict) and opp.reward_confirmed and opp.reward_usd is not None
+    if isinstance(gitpay, dict):
+        if not gitpay_allowed:
+            reasons.append('Gitpay is disabled or payout setup is unverified in the current configuration')
+        raw_checked = gitpay.get('verified_at')
+        checked = _date(raw_checked) if isinstance(raw_checked, str) else None
+        if checked is None or checked > current or current - checked > timedelta(hours=24):
+            reasons.append('Gitpay funding verification missing or stale')
+        if gitpay.get('payout_ready') is not True:
+            reasons.append('Gitpay payout setup unverified')
+        pr_count = gitpay.get('open_pr_count')
+        if type(pr_count) is not int or pr_count < 0:
+            reasons.append('Open related pull request count unverified')
+        elif pr_count > 2:
+            reasons.append('More than two open pull requests reference this issue')
+        deadline = gitpay.get('deadline')
+        if deadline is not None:
+            expiry_gitpay = _date(deadline) if isinstance(deadline, str) else None
+            if expiry_gitpay is None or expiry_gitpay <= current:
+                reasons.append('Gitpay deadline invalid or expired')
+    if not independent_gitpay_payout and opp.funding_pool_usd is not None and opp.funding_pool_usd > 0:
         try:
             issuehunt_meta = json.loads(opp.raw_json).get('issuehunt', {})
         except (ValueError, TypeError, AttributeError):
@@ -296,7 +330,7 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
         superteam_meta = json.loads(opp.raw_json).get('superteam_earn', {})
     except (ValueError, TypeError, AttributeError):
         superteam_meta = {}
-    if isinstance(superteam_meta, dict) and superteam_meta.get('competitive') is True:
+    if not independent_gitpay_payout and isinstance(superteam_meta, dict) and superteam_meta.get('competitive') is True:
         reasons.append('Superteam Earn bounty is competitive; no individual payout is guaranteed')
     token = opp.payout_type == 'token'
     if not opp.reward_confirmed or opp.payout_type not in {'fixed', 'hourly', 'token'}:
@@ -390,7 +424,7 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
         if (re.search(r'\b(?:do not|don.t|no)\s+(?:submit|open|send)\s+(?:a\s+)?(?:PR|pull requests?|patch(?:es)?)\b', body, re.I)
                 or re.search(r'\bno\s+(?:external|outside|community)\s+(?:PRs?|pull requests?)\s+(?:(?:are|will be)\s+)?(?:accepted|allowed|considered|reviewed)\b', body, re.I)):
             reasons.append('Issue does not accept a pull request')
-    else:
+    if not github_issue or isinstance(gitpay, dict):
         for value, label in [(opp.deliverable, 'Deliverable'), (opp.acceptance_criteria, 'Acceptance criteria'), (opp.submission_method, 'Submission method')]:
             if not value.strip():
                 reasons.append(f'{label} missing')

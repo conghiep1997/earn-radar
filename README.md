@@ -25,6 +25,8 @@ earn-radar list --kind bounty --limit 10
 
 ## Discovery sources
 
+The repository's `config.yaml` enables Gitpay discovery. Configurations without a Gitpay section leave it disabled. The Explore adapter checks listing details and the canonical GitHub issue independently. Funding requires matching USD settlements, and the alert threshold applies to the contributor's documented 92% share. `sources.gitpay.payout_ready` defaults to `false`, which blocks Gitpay-backed alerts and workspace preparation. Set it only after confirming an active, usable payout method for the account. Gitpay-linked tasks are checked again before alerting and preparing a workspace.
+
 `config.yaml` enables GitHub issue search, Opire's public bounty board, and IssueHunt's funded-issue board. GitHub searches include Python, TypeScript and n8n bounty text, USD/stablecoin payouts, Algora/Opire references, and the bounty/paid/reward labels. Text queries run before broad labels. Results are ordered by recent updates so older tasks with renewed activity can be discovered. Provider names or labels alone do not establish funding or eligibility.
 
 Each GitHub query fetches up to `per_page × max_pages` rows (default 50 × 2), bounded by GitHub's 1,000-result search cap. Duplicate issue IDs across queries/pages are merged. HTTP 403/429 stops further search requests for that scan and reports a partial result instead of hammering the API. Authentication via `GITHUB_TOKEN` is recommended; GitHub rate limits still apply.

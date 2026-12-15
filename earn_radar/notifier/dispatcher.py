@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -176,7 +177,14 @@ def _format_message(opp: Opportunity, filters: FiltersConfig | None = None) -> s
         sections.append("\n".join(("🪙 TOKEN DETAILS", *token_lines)))
 
     task_url = re.sub(r"\s+", "", opp.url)
-    sections.append(f"Open task: {task_url}")
+    links = [f"Open task: {task_url}"]
+    try:
+        gitpay = json.loads(opp.raw_json).get('gitpay')
+    except (AttributeError, TypeError, ValueError):
+        gitpay = None
+    if isinstance(gitpay, dict) and type(gitpay.get('id')) is int:
+        links.append(f"Gitpay bounty: https://gitpay.me/#/task/{gitpay['id']}")
+    sections.append("\n".join(links))
     return "\n\n━━━━━━━━━━━━━━━━━━\n\n".join(sections)
 
 

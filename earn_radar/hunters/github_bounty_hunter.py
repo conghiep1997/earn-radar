@@ -167,7 +167,7 @@ class GitHubBountyHunter(BaseHunter):
                         hourly_usd=None,
                         competition_count=max(0, int(item.get("comments", 0) or 0)),
                         created_at=item.get("created_at") or "",
-                        raw_json=json.dumps(item, ensure_ascii=False),
+                        raw_json=json.dumps({key: value for key, value in item.items() if key != 'gitpay'}, ensure_ascii=False),
                     ))
                     # A mirror's OPEN state does not establish the upstream state.
                     if not src_match and item.get("state") in {"open", "closed"}:
@@ -208,7 +208,9 @@ def verification_summary(exc: ValueError) -> str:
     return 'request failed or issue data was invalid'
 
 
-def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = None) -> Opportunity:
+def refresh_github_opportunity(
+    opp: Opportunity, client: httpx.Client | None = None, *, gitpay_listing: dict | None = None,
+) -> Opportunity:
     """Fetch the canonical issue and replace all stale qualification evidence.
 
     Failure raises ValueError before any prep side effects can occur. Search or
@@ -256,6 +258,50 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
                 raise ValueError('Redirected issue is missing a canonical GitHub URL')
             owner, repo, number = canonical.groups()
         raw_payload = dict(payload)
+        raw_payload.pop('gitpay', None)
+        if payload['state'] == 'open':
+            from earn_radar.hunters.gitpay_hunter import read_listing, stored_listing
+
+            prior_gitpay = stored_listing(opp)
+            if gitpay_listing is None and prior_gitpay is not None:
+                with httpx.Client(timeout=15, follow_redirects=False) as gitpay_client:
+                    gitpay_listing = read_listing(
+                        gitpay_client, prior_gitpay.get('id'), prior_gitpay.get('issue_url') or opp.url,
+                        payout_ready=prior_gitpay.get('payout_ready') is True,
+                    )
+            if gitpay_listing is not None:
+                gitpay_listing = dict(gitpay_listing)
+                timeline = connection.get(
+                    f'https://api.github.com/repos/{owner}/{repo}/issues/{number}/timeline',
+                    headers=headers, params={'per_page': 100},
+                )
+                if timeline.status_code in {403, 429}:
+                    timeline.raise_for_status()
+                gitpay_listing['open_pr_count'] = None
+                try:
+                    events = timeline.json() if timeline.is_success else None
+                except ValueError:
+                    events = None
+                if isinstance(events, list):
+                    open_prs = set()
+                    complete = 'next' not in timeline.links
+                    for event in events:
+                        if not isinstance(event, dict) or not isinstance(event.get('event'), str):
+                            complete = False
+                            continue
+                        if event['event'] != 'cross-referenced':
+                            continue
+                        source = event.get('source')
+                        issue = source.get('issue') if isinstance(source, dict) else None
+                        if (not isinstance(issue, dict) or issue.get('state') not in {'open', 'closed'}
+                                or not isinstance(issue.get('html_url'), str) or not issue['html_url']):
+                            complete = False
+                            continue
+                        if issue.get('pull_request') and issue['state'] == 'open':
+                            open_prs.add(issue['html_url'])
+                    if len(open_prs) > 2 or complete:
+                        gitpay_listing['open_pr_count'] = len(open_prs)
+                raw_payload['gitpay'] = gitpay_listing
         try:
             candidate_metadata = json.loads(opp.raw_json).get('issuehunt')
         except (AttributeError, TypeError, ValueError):
@@ -277,6 +323,8 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
         raise
     except httpx.HTTPStatusError as exc:
         detail = "Unable to verify current GitHub issue terms/state"
+        if exc.request.url.host == 'gitpay.me':
+            detail = 'Unable to verify current Gitpay payout'
         if retry_after := exc.response.headers.get('Retry-After'):
             detail += f' (Retry-After: {retry_after})'
         raise GitHubVerificationError(detail,
