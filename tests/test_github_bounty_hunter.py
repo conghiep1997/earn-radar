@@ -1,5 +1,7 @@
 """Unit tests for GitHubBountyHunter with mocked HTTP transport."""
 
+import time
+
 import httpx
 import pytest
 
@@ -55,8 +57,9 @@ def test_github_bounty_hunter_fetch_mocked() -> None:
     assert opp.competition_count == 3
 
 
-def test_github_bounty_hunter_handles_http_error_without_leaking_token(caplog) -> None:
+def test_github_bounty_hunter_handles_http_error_without_leaking_token(caplog, monkeypatch) -> None:
     token = "ghs_sensitive_test_token_123"
+    monkeypatch.setattr(time, "sleep", lambda _: None)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -299,9 +302,10 @@ def test_hunter_rejects_unbounded_search_options(options) -> None:
 
 
 @pytest.mark.parametrize('status', [403, 429])
-def test_rate_limit_aborts_remaining_queries_and_resets_on_next_fetch(status) -> None:
+def test_rate_limit_aborts_remaining_queries_and_resets_on_next_fetch(status, monkeypatch) -> None:
     calls = []
     limited = True
+    monkeypatch.setattr(time, "sleep", lambda _: None)
 
     def handler(request):
         calls.append(request)
@@ -312,11 +316,166 @@ def test_rate_limit_aborts_remaining_queries_and_resets_on_next_fetch(status) ->
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         hunter = GitHubBountyHunter(labels=['bounty', 'paid'], queries=['bounty USD'], client=client)
         assert hunter.fetch() == []
-        assert len(calls) == 1 and len(hunter.errors) == 1
+        expected_first_fetch_calls = 2 if status == 429 else 1
+        assert len(calls) == expected_first_fetch_calls and len(hunter.errors) == 1
         limited = False
         assert len(hunter.fetch()) == 1
-        assert len(calls) == 3
+        assert len(calls) == expected_first_fetch_calls + 2
         assert not hunter.errors
+
+
+def test_secondary_rate_limit_retries_after_retry_after(monkeypatch) -> None:
+    calls = []
+    waits = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                403,
+                json={"message": "You have exceeded a secondary rate limit."},
+                headers={"Retry-After": "17"},
+            )
+        return httpx.Response(200, json={"items": [_issue(9)]})
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=["bounty USD"], client=client)
+        rows = hunter.fetch()
+
+    assert len(calls) == 2
+    assert waits == [17]
+    assert [row.external_id for row in rows] == ["9"]
+    assert not hunter.errors
+
+
+def test_repeated_secondary_rate_limit_waits_minimum_then_stops(monkeypatch) -> None:
+    calls = []
+    waits = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."})
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=["bounty USD"], client=client)
+        assert hunter.fetch() == []
+
+    assert len(calls) == 2
+    assert waits == [60]
+    assert len(hunter.errors) == 1
+
+
+def test_primary_rate_limit_waits_until_reset(monkeypatch) -> None:
+    calls = []
+    waits = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1025"})
+        return httpx.Response(200, json={"items": [_issue(9)]})
+
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=["bounty USD"], client=client)
+        rows = hunter.fetch()
+
+    assert len(calls) == 2
+    assert waits == [25]
+    assert [row.external_id for row in rows] == ["9"]
+    assert not hunter.errors
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Retry-After": "-1"},
+        {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "999"},
+    ],
+)
+def test_expired_rate_limit_hints_use_minimum_wait(headers, monkeypatch) -> None:
+    calls = []
+    waits = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."}, headers=headers)
+
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=["bounty USD"], client=client)
+        assert hunter.fetch() == []
+
+    assert len(calls) == 2
+    assert waits == [60]
+    assert len(hunter.errors) == 1
+
+
+def test_retry_after_over_budget_defers_without_sleeping(monkeypatch) -> None:
+    calls = []
+    waits = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(
+            403,
+            json={"message": "You have exceeded a secondary rate limit."},
+            headers={"Retry-After": "999999999999"},
+        )
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=["bounty USD"], client=client)
+        assert hunter.fetch() == []
+
+    assert len(calls) == 1
+    assert waits == []
+    assert "per-scan wait budget" in hunter.errors[0]
+
+
+def test_rate_limit_wait_budget_is_shared_across_search_pages(monkeypatch) -> None:
+    calls = []
+    waits = []
+    first_page_two_queries = {
+        "python": {"items": [_issue(1)], "total_count": 2},
+        "javascript": {"items": [_issue(2)], "total_count": 2},
+    }
+
+    def handler(request):
+        query = request.url.params["q"].split()[-1]
+        page = int(request.url.params["page"])
+        calls.append((query, page))
+        if page == 1:
+            return httpx.Response(200, json=first_page_two_queries[query])
+        if query == "python" and calls.count((query, page)) == 1:
+            return httpx.Response(
+                403,
+                json={"message": "You have exceeded a secondary rate limit."},
+                headers={"Retry-After": "40"},
+            )
+        if query == "python":
+            return httpx.Response(200, json={"items": [_issue(3)]})
+        return httpx.Response(
+            403,
+            json={"message": "You have exceeded a secondary rate limit."},
+            headers={"Retry-After": "40"},
+        )
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(
+            labels=[], queries=["python", "javascript"], per_page=1, max_pages=2, client=client,
+        )
+        rows = hunter.fetch()
+
+    assert calls == [("python", 1), ("javascript", 1), ("python", 2), ("python", 2), ("javascript", 2)]
+    assert waits == [40]
+    assert {row.external_id for row in rows} == {"1", "2", "3"}
+    assert "per-scan wait budget" in hunter.errors[0]
 
 
 def test_github_discovery_defensively_skips_already_paid_rows():
@@ -329,8 +488,9 @@ def test_github_discovery_defensively_skips_already_paid_rows():
     assert [row.external_id for row in rows] == ['2']
 
 
-def test_first_pages_have_priority_before_a_rate_limit():
+def test_first_pages_have_priority_before_a_rate_limit(monkeypatch):
     calls = []
+    monkeypatch.setattr(time, "sleep", lambda _: None)
 
     def handler(request):
         query, page = request.url.params['q'], int(request.url.params['page'])
@@ -343,7 +503,7 @@ def test_first_pages_have_priority_before_a_rate_limit():
         hunter = GitHubBountyHunter(labels=[], queries=['python', 'typescript', 'javascript'],
                                     per_page=1, max_pages=2, client=client)
         rows = hunter.fetch()
-    assert calls == [('python', 1), ('typescript', 1), ('javascript', 1), ('python', 2)]
+    assert calls == [('python', 1), ('typescript', 1), ('javascript', 1), ('python', 2), ('python', 2)]
     assert [row.external_id for row in rows] == ['1', '2', '3']
     assert len(hunter.errors) == 1
 

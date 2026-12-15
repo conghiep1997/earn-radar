@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -42,6 +45,7 @@ class GitHubBountyHunter(BaseHunter):
 
     source_name = "github_bounty"
     SEARCH_URL = "https://api.github.com/search/issues"
+    RATE_LIMIT_WAIT_BUDGET_SECONDS = 60.0
 
     def __init__(
         self,
@@ -64,6 +68,7 @@ class GitHubBountyHunter(BaseHunter):
         self._external_client = client
         self.errors: list[str] = []
         self._rate_limited = False
+        self._rate_limit_wait_used = 0.0
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -111,6 +116,49 @@ class GitHubBountyHunter(BaseHunter):
             details.append(f"({', '.join(metadata)})")
         return ": ".join(details[:1]) + (f": {' '.join(details[1:])}" if len(details) > 1 else "")
 
+    def _is_rate_limit_response(self, response: httpx.Response) -> bool:
+        if response.status_code == 429 or response.headers.get("retry-after"):
+            return True
+        if response.headers.get("x-ratelimit-remaining") == "0":
+            return True
+        if len(response.content) > 8192:
+            return False
+        try:
+            payload = response.json()
+        except (ValueError, RecursionError):
+            return False
+        message = payload.get("message") if isinstance(payload, dict) else None
+        return isinstance(message, str) and "rate limit" in message.casefold()
+
+    def _rate_limit_wait_seconds(self, response: httpx.Response) -> float:
+        waits: list[float] = []
+        retry_after = response.headers.get("retry-after")
+        if retry_after:
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                except (OverflowError, TypeError, ValueError):
+                    delay = math.nan
+            if math.isfinite(delay) and delay >= 0:
+                waits.append(delay)
+
+        if response.headers.get("x-ratelimit-remaining") == "0":
+            try:
+                reset_at = float(response.headers["x-ratelimit-reset"])
+            except (KeyError, ValueError):
+                reset_at = math.nan
+            if math.isfinite(reset_at):
+                delay = reset_at - time.time()
+                if delay > 0:
+                    waits.append(delay)
+
+        return max(waits) if waits else 60.0
+
     def _search_queries(self) -> list[str]:
         """Always scope additional search fragments to open issues."""
         # Spend the search budget on targeted discoveries before broad labels.
@@ -129,14 +177,32 @@ class GitHubBountyHunter(BaseHunter):
     def _fetch_page(self, client: httpx.Client, query: str, page: int) -> tuple[list[dict], bool]:
         context = f"GitHub search '{query}' page {page}"
         try:
-            resp = client.get(
-                self.SEARCH_URL,
-                params={"q": query, "sort": "updated", "order": "desc",
-                        "per_page": self.per_page, "page": page},
-                headers=self._headers(),
-            )
-            if resp.status_code != 200:
-                self._rate_limited = resp.status_code in {403, 429}
+            for attempt in range(2):
+                resp = client.get(
+                    self.SEARCH_URL,
+                    params={"q": query, "sort": "updated", "order": "desc",
+                            "per_page": self.per_page, "page": page},
+                    headers=self._headers(),
+                )
+                if resp.status_code == 200:
+                    break
+                if resp.status_code in {403, 429}:
+                    self._rate_limited = True
+                    if attempt == 0 and self._is_rate_limit_response(resp):
+                        delay = self._rate_limit_wait_seconds(resp)
+                        remaining_budget = self.RATE_LIMIT_WAIT_BUDGET_SECONDS - self._rate_limit_wait_used
+                        if delay <= remaining_budget:
+                            logger.warning("GitHub search rate limited; retrying after %.1f seconds", delay)
+                            time.sleep(delay)
+                            self._rate_limit_wait_used += delay
+                            self._rate_limited = False
+                            continue
+                        detail = self._http_error_detail(resp)
+                        detail += (
+                            f"; retry deferred because the required wait exceeds the "
+                            f"{self.RATE_LIMIT_WAIT_BUDGET_SECONDS:g}s per-scan wait budget"
+                        )
+                        raise ValueError(detail)
                 raise ValueError(self._http_error_detail(resp))
             data = resp.json()
             if not isinstance(data, dict) or not isinstance(data.get("items"), list):
@@ -188,6 +254,7 @@ class GitHubBountyHunter(BaseHunter):
         results: dict[str, Opportunity] = {}
         self.errors.clear()
         self._rate_limited = False
+        self._rate_limit_wait_used = 0.0
         client = self._external_client or httpx.Client(timeout=15.0, follow_redirects=True)
         try:
             for item in self._search_items(client):
