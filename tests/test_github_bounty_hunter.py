@@ -504,14 +504,14 @@ def test_rate_limit_wait_budget_is_shared_across_search_pages(monkeypatch, no_se
             return httpx.Response(
                 403,
                 json={"message": "You have exceeded a secondary rate limit."},
-                headers={"Retry-After": "40"},
+                headers={"Retry-After": "100"},
             )
         if query == "python":
             return httpx.Response(200, json={"items": [_issue(3)]})
         return httpx.Response(
             403,
             json={"message": "You have exceeded a secondary rate limit."},
-            headers={"Retry-After": "40"},
+            headers={"Retry-After": "100"},
         )
 
     monkeypatch.setattr(time, "sleep", waits.append)
@@ -525,7 +525,7 @@ def test_rate_limit_wait_budget_is_shared_across_search_pages(monkeypatch, no_se
         ("python", 1), ("javascript", 1), ("python", 2), ("python", 2),
         ("javascript", 2), ("javascript", 2),
     ]
-    assert waits == [40, 40]
+    assert waits == [100, 100]
     assert {row.external_id for row in rows} == {"1", "2", "3"}
     assert "per-scan wait budget" in hunter.errors[0]
 
