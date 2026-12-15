@@ -44,6 +44,27 @@ def test_extraction_does_not_trust_cached_quote():
     assert fresh.token_price_usd is None
     assert not fresh.token_liquidity_verified
 
+
+@pytest.mark.parametrize('currency', ['USDC', 'USDT'])
+def test_stablecoin_bounties_require_market_verification(currency):
+    source = Opportunity(source='github', external_id='stable', kind='bounty',
+        title='Python fix', url='https://github.com/a/b/issues/1', created_at='2026-12-14',
+        raw_json=json.dumps({'body': f'Reward: 10 {currency}'}))
+    extracted = extract_evidence(source)
+    assert extracted.payout_type == 'token'
+    assert extracted.reward_usd is None
+    assert qualify(extracted, FiltersConfig()).category == 'review_needed'
+
+
+@pytest.mark.parametrize('body', ['Reward: $10 paid in doge', 'Reward: $10\nPaid in DOGE'])
+def test_paid_in_token_is_case_insensitive_and_requires_token_verification(body):
+    source = Opportunity(source='github', external_id='doge', kind='bounty',
+        title='Python fix', url='https://github.com/a/b/issues/1', created_at='2026-12-14',
+        raw_json=json.dumps({'body': body}))
+    extracted = extract_evidence(source)
+    assert not extracted.reward_confirmed
+    assert qualify(extracted, FiltersConfig()).category == 'review_needed'
+
 @pytest.mark.parametrize('reward', ['10 USDC.e', '1 ETH.e', '0,001 ETH'])
 def test_ambiguous_variants_not_confirmed(reward):
     from earn_radar.qualification import parse_reward

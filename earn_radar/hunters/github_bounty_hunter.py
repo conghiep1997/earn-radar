@@ -1,4 +1,4 @@
-"""GitHub Bounty Hunter: scans open GitHub issues with bounty/paid/reward labels."""
+"""Discover open GitHub issues through labels and explicit payout/provider searches."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ _SOURCE_URL_RE = re.compile(
 
 def parse_reward_usd(text: str) -> float | None:
     amount, currency, payout, confirmed = parse_reward(text)
-    return amount if confirmed and payout == "fixed" and currency in {"USD", "USDC", "USDT"} else None
+    return amount if confirmed and payout == "fixed" and currency == "USD" else None
 
 
 def _extract_repo_from_url(repository_url: str, html_url: str) -> str:
@@ -37,7 +37,7 @@ def _extract_repo_from_url(repository_url: str, html_url: str) -> str:
 
 
 class GitHubBountyHunter(BaseHunter):
-    """Fetches open GitHub issues with bounty-related labels."""
+    """Fetches bounded pages of open issues across label and payout searches."""
 
     source_name = "github_bounty"
     SEARCH_URL = "https://api.github.com/search/issues"
@@ -45,15 +45,24 @@ class GitHubBountyHunter(BaseHunter):
     def __init__(
         self,
         labels: list[str] | None = None,
-        per_page: int = 20,
+        per_page: int = 50,
         token: str | None = None,
         client: httpx.Client | None = None,
+        queries: list[str] | None = None,
+        max_pages: int = 2,
     ) -> None:
         self.labels = ["bounty", "paid", "reward"] if labels is None else labels
+        if not 1 <= per_page <= 100 or not 1 <= max_pages <= 10:
+            raise ValueError("GitHub per_page must be 1..100 and max_pages must be 1..10")
         self.per_page = per_page
+        self.max_pages = min(max_pages, 1000 // per_page)
+        self.queries = [] if queries is None else queries
+        if len(self.queries) > 20:
+            raise ValueError("GitHub supports at most 20 additional discovery queries")
         self.token = token if token is not None else os.getenv("GITHUB_TOKEN", "")
         self._external_client = client
         self.errors: list[str] = []
+        self._rate_limited = False
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -64,44 +73,70 @@ class GitHubBountyHunter(BaseHunter):
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _search_queries(self) -> list[str]:
+        """Always scope additional search fragments to open issues."""
+        # Spend the search budget on targeted discoveries before broad labels.
+        fragments = self.queries + [f'label:"{label}"' for label in self.labels]
+        return list(dict.fromkeys(
+            f'is:issue is:open {fragment.strip()}'
+            for fragment in fragments if fragment.strip()
+        ))
+
+    def _fetch_query(self, client: httpx.Client, query: str) -> list[dict]:
+        items: list[dict] = []
+        for page in range(1, self.max_pages + 1):
+            try:
+                resp = client.get(
+                    self.SEARCH_URL,
+                    params={"q": query, "sort": "updated", "order": "desc",
+                            "per_page": self.per_page, "page": page},
+                    headers=self._headers(),
+                )
+                if resp.status_code != 200:
+                    if resp.status_code in {403, 429}:
+                        self._rate_limited = True
+                    raise ValueError(f"HTTP {resp.status_code}")
+                data = resp.json()
+                if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                    raise ValueError("malformed search response")
+                batch = data["items"]
+                if any(
+                    not isinstance(item, dict)
+                    or not isinstance(item.get("title"), str)
+                    or not isinstance(item.get("html_url"), str)
+                    or not isinstance(item.get("body") or "", str)
+                    for item in batch
+                ):
+                    raise ValueError("malformed search items")
+            except (httpx.HTTPError, ValueError) as exc:
+                msg = f"GitHub search '{query}' page {page} failed: {exc}"
+                logger.warning(msg)
+                self.errors.append(msg)
+                break
+            items.extend(batch)
+            if data.get("incomplete_results") is True:
+                msg = f"GitHub search '{query}' page {page} returned incomplete results"
+                logger.warning(msg)
+                self.errors.append(msg)
+                break
+            if len(batch) < self.per_page:
+                break
+            total = data.get("total_count")
+            if isinstance(total, int) and total <= page * self.per_page:
+                break
+        return items
+
     def fetch(self) -> list[Opportunity]:
         results: dict[str, Opportunity] = {}
         self.errors.clear()
+        self._rate_limited = False
         client = self._external_client or httpx.Client(timeout=15.0, follow_redirects=True)
         try:
-            for label in self.labels:
-                query = f'is:issue is:open label:"{label}"'
-                try:
-                    resp = client.get(
-                        self.SEARCH_URL,
-                        params={
-                            "q": query,
-                            "sort": "created",
-                            "order": "desc",
-                            "per_page": self.per_page,
-                        },
-                        headers=self._headers(),
-                    )
-                    if resp.status_code != 200:
-                        msg = f"GitHub search for label '{label}' returned HTTP {resp.status_code}"
-                        logger.warning(msg)
-                        self.errors.append(msg)
-                        continue
-                    data = resp.json()
-                except (httpx.HTTPError, ValueError) as exc:
-                    msg = f"GitHub search for label '{label}' failed: {exc}"
-                    logger.warning(msg)
-                    self.errors.append(msg)
-                    continue
-
-                if not isinstance(data, dict):
-                    continue
-                items = data.get("items") or []
-                if not isinstance(items, list):
-                    continue
-
-                for item in items:
+            for query in self._search_queries():
+                for item in self._fetch_query(client, query):
                     if not isinstance(item, dict):
+                        continue
+                    if "pull_request" in item or item.get("state") == "closed":
                         continue
                     ext_id = str(item.get("id") or item.get("html_url") or "").strip()
                     title = (item.get("title") or "").strip()
@@ -116,7 +151,7 @@ class GitHubBountyHunter(BaseHunter):
                     label_names = [
                         lbl.get("name", "")
                         for lbl in raw_labels
-                        if isinstance(lbl, dict) and lbl.get("name")
+                        if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl.get("name")
                     ]
                     reward = parse_reward_usd(f"{title}\n{' '.join(label_names)}\n{body}")
                     repo = _extract_repo_from_url("" if src_match else item.get("repository_url", ""), html_url)
@@ -146,6 +181,8 @@ class GitHubBountyHunter(BaseHunter):
                             previous.duplicate_of = html_url
                         else:
                             results[ext_id].duplicate_of = html_url
+                if self._rate_limited:
+                    break
         finally:
             if self._external_client is None:
                 client.close()
@@ -153,6 +190,12 @@ class GitHubBountyHunter(BaseHunter):
 
 
 _ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/(\d+)/?$")
+
+
+class GitHubVerificationError(ValueError):
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = None) -> Opportunity:
@@ -177,19 +220,29 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
         payload = response.json()
         if not isinstance(payload, dict) or payload.get('state') not in {'open', 'closed'} or 'pull_request' in payload:
             raise ValueError("GitHub issue response is missing a valid issue state")
+        raw_payload = dict(payload)
+        try:
+            candidate_metadata = json.loads(opp.raw_json).get('issuehunt')
+        except (AttributeError, TypeError, ValueError):
+            candidate_metadata = None
+        if isinstance(candidate_metadata, dict) and candidate_metadata.get('funded') is True:
+            raw_payload['issuehunt'] = candidate_metadata
         fresh = Opportunity(
-            id=opp.id, source=opp.source, external_id=opp.external_id, kind=opp.kind,
+            id=opp.id, source=opp.source, external_id=str(payload.get('id') or opp.external_id), kind=opp.kind,
             title=payload.get('title') or opp.title, url=opp.url,
             repo_or_company=f"{owner}/{repo}",
             language=", ".join(label.get('name', '') for label in payload.get('labels', []) if isinstance(label, dict)),
             created_at=payload.get('created_at') or opp.created_at,
-            raw_json=json.dumps(payload), status=opp.status, duplicate_of=opp.duplicate_of,
+            raw_json=json.dumps(raw_payload), status=opp.status, duplicate_of=opp.duplicate_of,
         )
         result = extract_evidence(fresh)
         result.verified_at = datetime.now(timezone.utc).isoformat()
         return result
+    except httpx.HTTPStatusError as exc:
+        raise GitHubVerificationError("Unable to verify current GitHub issue terms/state",
+                                      status_code=exc.response.status_code) from exc
     except (httpx.HTTPError, ValueError, TypeError) as exc:
-        raise ValueError("Unable to verify current GitHub issue terms/state") from exc
+        raise GitHubVerificationError("Unable to verify current GitHub issue terms/state") from exc
     finally:
         if own_client:
             connection.close()

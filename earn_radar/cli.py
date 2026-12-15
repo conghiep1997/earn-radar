@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from collections import Counter
 from pathlib import Path
 from typing import Literal, Optional
@@ -18,6 +20,9 @@ from earn_radar.executor.proposal_drafter import draft_proposal
 from earn_radar.hunters.base import Opportunity
 from earn_radar.hunters.github_bounty_hunter import GitHubBountyHunter, refresh_github_opportunity
 from earn_radar.hunters.remote_job_hunter import RemoteJobHunter
+from earn_radar.hunters.opire_board_hunter import OpireBoardHunter
+from earn_radar.hunters.issuehunt_hunter import IssueHuntHunter
+from earn_radar.hunters.superteam_earn_hunter import SuperteamEarnHunter
 from earn_radar.notifier.dispatcher import Notifier
 from earn_radar.qualification import extract_evidence, qualify
 from earn_radar.token_market import verify_token_reward
@@ -48,6 +53,7 @@ def scan(
     cfg = _load_cfg_or_exit(config_path)
     db = Database(db_path or cfg.database.path)
     db.migrate()
+    db.requalify(cfg.filters)
 
     fetched: list[Opportunity] = []
     errors: list[str] = []
@@ -55,20 +61,60 @@ def scan(
         gh = GitHubBountyHunter(
             labels=cfg.sources.github_bounty.labels,
             per_page=cfg.sources.github_bounty.per_page,
+            queries=cfg.sources.github_bounty.queries,
+            max_pages=cfg.sources.github_bounty.max_pages,
         )
-        fetched.extend(gh.fetch())
+        github_items = gh.fetch()
+        console.print(f"Discovered via {escape(gh.source_name)}: {len(github_items)}")
+        fetched.extend(github_items)
         errors.extend(gh.errors)
+
+    if cfg.sources.opire_board.enabled:
+        board = OpireBoardHunter(limit=cfg.sources.opire_board.limit)
+        board_items = board.fetch()
+        console.print(f"Discovered via {escape(board.source_name)}: {len(board_items)}")
+        fetched.extend(board_items)
+        errors.extend(board.errors)
+
+    if cfg.sources.issuehunt.enabled:
+        issuehunt = IssueHuntHunter(
+            limit=cfg.sources.issuehunt.limit,
+            min_bounty_usd=cfg.filters.min_bounty_usd,
+        )
+        issuehunt_items = issuehunt.fetch()
+        console.print(f"Discovered via {escape(issuehunt.source_name)}: {len(issuehunt_items)}")
+        fetched.extend(issuehunt_items)
+        errors.extend(issuehunt.errors)
+
+    if cfg.sources.superteam_earn.enabled:
+        superteam = SuperteamEarnHunter(
+            limit=cfg.sources.superteam_earn.limit,
+            target_stacks=cfg.filters.target_stacks,
+        )
+        superteam_items = superteam.fetch()
+        console.print(f"Discovered via {escape(superteam.source_name)}: {len(superteam_items)}")
+        fetched.extend(superteam_items)
+        errors.extend(superteam.errors)
 
     if cfg.sources.remote_job.enabled:
         rj = RemoteJobHunter(
             providers=cfg.sources.remote_job.providers,
             limit_per_provider=cfg.sources.remote_job.limit_per_provider,
         )
-        fetched.extend(rj.fetch())
+        remote_items = rj.fetch()
+        for source, count in sorted(Counter(opp.source for opp in remote_items).items()):
+            console.print(f"Discovered via {escape(source)}: {count}")
+        fetched.extend(remote_items)
         errors.extend(rj.errors)
 
+    # Keep one canonical GitHub record when multiple discovery boards list it.
+    unique_fetched: dict[tuple[str, str], Opportunity] = {}
+    for opportunity in fetched:
+        unique_fetched[(opportunity.source, opportunity.external_id)] = opportunity
+    fetched = list(unique_fetched.values())
     fetched = [qualify(verify_token_reward(extract_evidence(opp)), cfg.filters) for opp in fetched]
-    inserted, updated = db.upsert_opportunities(fetched)
+    _, _ = db.upsert_opportunities(fetched)
+    removed_count = db.prune_non_actionable()
 
     notifier = Notifier(
         filters=cfg.filters,
@@ -98,22 +144,23 @@ def scan(
     if alerts_sent > 0:
         notified_ids = notifier.notified_ids
         db.mark_notified(notified_ids)
-    if not unnotified and (cfg.sources.github_bounty.enabled or cfg.sources.remote_job.enabled):
+    removed_count += db.prune_non_actionable()
+    eligible_keys = {
+        (opp.source, opp.external_id)
+        for opp in db.list_opportunities(category="action_now", limit=1000000)
+    }
+    kept_count = sum(key in eligible_keys for key in fetched_keys)
+    filtered_count = len(fetched) - kept_count
+    if not unnotified and (cfg.sources.github_bounty.enabled or cfg.sources.remote_job.enabled or cfg.sources.opire_board.enabled or cfg.sources.issuehunt.enabled or cfg.sources.superteam_earn.enabled):
         if notifier.notify_scan_status(fetched_count=len(fetched), source_errors=len(errors) + verification_errors):
             console.print("Telegram scan status sent (silent).")
     errors.extend(notifier.errors)
 
-    stored = [db.get_opportunity(opp.id) for opp in db.list_opportunities(category="all", limit=1000000)
-              if (opp.source, opp.external_id) in fetched_keys]
-    for category, count in sorted(Counter(opp.category for opp in stored if opp is not None).items()):
-        console.print(f"{category}: {count}")
-    for reason, count in sorted(Counter(reason for opp in stored if opp is not None for reason in opp.classification_reasons).items()):
-        console.print(f"  {escape(reason)}: {count}")
-
     for err in errors:
         console.print(f"[yellow]Warning:[/yellow] {escape(err)}")
     console.print(
-        f"[green]Scan complete.[/green] Fetched: {len(fetched)} | Inserted: {inserted} | Updated: {updated} | Alerts: {alerts_sent}"
+        f"[green]Scan complete.[/green] Fetched: {len(fetched)} | Eligible: {kept_count} | "
+        f"Filtered: {filtered_count} | Removed: {removed_count} | Alerts: {alerts_sent}"
     )
 
 
@@ -158,10 +205,30 @@ def list_opportunities(
             if opp.reward_usd is not None
             else (f"${opp.hourly_usd:.0f}/hr" if opp.hourly_usd is not None else "-")
         )
+        try:
+            raw_payload = json.loads(opp.raw_json)
+        except (ValueError, TypeError):
+            raw_payload = {}
+        issuehunt_pool = isinstance(raw_payload, dict) and isinstance(raw_payload.get("issuehunt"), dict) and raw_payload["issuehunt"].get("share_confirmed") is not True
+        superteam_pool = isinstance(raw_payload, dict) and isinstance(raw_payload.get("superteam_earn"), dict) and raw_payload["superteam_earn"].get("share_confirmed") is not True
+        unresolved_pool = issuehunt_pool or superteam_pool
+        if issuehunt_pool and opp.funding_pool_usd is not None:
+            rate = f"Pool ${opp.funding_pool_usd:.2f}; share TBD"
+        elif superteam_pool:
+            structured_pool = raw_payload.get("reward_pool") if isinstance(raw_payload, dict) else None
+            token = raw_payload.get("token", "") if isinstance(raw_payload, dict) else ""
+            try:
+                pool_value = float(structured_pool)
+                valid_pool = math.isfinite(pool_value) and pool_value > 0
+            except (TypeError, ValueError):
+                valid_pool = False
+                pool_value = 0.0
+            rate = f"Prize pool {pool_value:g} {token}; payout TBD" if valid_pool else "Prize pool unknown; payout TBD"
         if opp.payout_type == 'token':
-            rate = f'{opp.reward_amount:g} {opp.currency}' if opp.reward_amount is not None else opp.currency
-            if opp.reward_usd is not None:
-                rate += f' (~${opp.reward_usd:.2f})'
+            if not unresolved_pool:
+                rate = f'{opp.reward_amount:g} {opp.currency}' if opp.reward_amount is not None else opp.currency
+                if opp.reward_usd is not None:
+                    rate += f' (~${opp.reward_usd:.2f})'
         table.add_row(
             str(opp.id or ""),
             opp.kind,

@@ -29,8 +29,31 @@ def test_silent_scan_status_retries_without_marking_opportunities(monkeypatch) -
     assert notifier.notify_scan_status(fetched_count=0)
     assert len(payloads) == 2
     assert all(p["disable_notification"] is True for p in payloads)
-    assert "không trả về cơ hội" in payloads[-1]["text"]
+    assert payloads[-1]["text"] == "earn-radar: Chưa tìm thấy task mới."
+    assert len(payloads[-1]["text"]) < 80
     assert notifier.notified_ids == [42]
+
+
+@pytest.mark.parametrize(
+    "fetched_count,source_errors,expected",
+    [
+        (4, 0, "earn-radar: Chưa có task mới đủ điều kiện (4 cơ hội đã quét)."),
+        (0, 2, "earn-radar: Chưa có task mới đủ điều kiện. Scan gặp 2 lỗi; xem log để biết thêm."),
+    ],
+)
+def test_scan_status_is_concise(fetched_count, source_errors, expected, monkeypatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    payloads = []
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: payloads.append(json.loads(request.content)) or httpx.Response(200)
+    ))
+    assert Notifier(telegram_enabled=True, client=client).notify_scan_status(
+        fetched_count=fetched_count, source_errors=source_errors
+    )
+    assert payloads[0]["disable_notification"] is True
+    assert payloads[0]["text"] == expected
+    assert len(payloads[0]["text"]) < 100
 
 
 @pytest.mark.parametrize("telegram_enabled,token,chat_id", [(False,"token","chat"), (True,"","chat"), (True,"token","")])

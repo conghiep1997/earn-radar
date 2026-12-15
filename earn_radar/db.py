@@ -93,6 +93,25 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_opportunities_canonical_url ON opportunities (canonical_url)",
         ],
     ),
+    (
+        5,
+        "archive_pruned_opportunities",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS opportunity_archive (
+                source TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                canonical_url TEXT NOT NULL DEFAULT '',
+                raw_json TEXT NOT NULL DEFAULT '{}',
+                qualification_json TEXT NOT NULL DEFAULT '{}',
+                notified_at TEXT,
+                archived_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (source, external_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_opportunity_archive_canonical_url ON opportunity_archive (canonical_url)",
+        ],
+    ),
 ]
 
 _BASE_FIELDS = {
@@ -194,23 +213,70 @@ class Database:
         with self.session() as conn:
             for item in items:
                 canonical_url = _canonical_url(item.url)
+                existing = conn.execute(
+                    "SELECT id, raw_json, qualification_json FROM opportunities WHERE source = ? AND external_id = ?",
+                    (item.source, item.external_id),
+                ).fetchone()
+                archive_matches = conn.execute(
+                    """
+                    SELECT source, external_id, raw_json, qualification_json, notified_at
+                    FROM opportunity_archive
+                    WHERE (source = ? AND external_id = ?)
+                        OR (? != '' AND canonical_url = ?)
+                    ORDER BY CASE WHEN source = ? AND external_id = ? THEN 0 ELSE 1 END,
+                        CASE WHEN raw_json LIKE '%issuehunt%' OR raw_json LIKE '%superteam_earn%' THEN 0 ELSE 1 END,
+                        CASE WHEN notified_at IS NOT NULL THEN 0 ELSE 1 END
+                    """,
+                    (item.source, item.external_id, canonical_url, canonical_url, item.source, item.external_id),
+                ).fetchall()
+                archived = None if existing is not None else next(iter(archive_matches), None)
+                history = existing if existing is not None else archived
+                archived_notified_at = next(
+                    (row["notified_at"] for row in archive_matches if row["notified_at"]), None
+                )
+                if history is not None:
+                    try:
+                        prior_raw = json.loads(history["raw_json"])
+                        incoming_raw = json.loads(item.raw_json)
+                    except (ValueError, TypeError):
+                        prior_raw, incoming_raw = {}, {}
+                    metadata_preserved = False
+                    if isinstance(prior_raw, dict) and isinstance(incoming_raw, dict):
+                        for key in ("issuehunt", "superteam_earn"):
+                            if isinstance(prior_raw.get(key), dict) and key not in incoming_raw:
+                                incoming_raw[key] = prior_raw[key]
+                                metadata_preserved = True
+                    if metadata_preserved:
+                        try:
+                            prior_q = json.loads(history["qualification_json"])
+                        except (ValueError, TypeError):
+                            prior_q = {}
+                        pool = prior_q.get("funding_pool_usd") if isinstance(prior_q, dict) else None
+                        unresolved_issuehunt = isinstance(incoming_raw.get("issuehunt"), dict) and incoming_raw["issuehunt"].get("share_confirmed") is not True
+                        unresolved_superteam = isinstance(incoming_raw.get("superteam_earn"), dict) and incoming_raw["superteam_earn"].get("share_confirmed") is not True
+                        item = item.model_copy(update={
+                            "raw_json": json.dumps(incoming_raw, ensure_ascii=False),
+                            "funding_pool_usd": item.funding_pool_usd if item.funding_pool_usd is not None else pool,
+                            **({"category": item.category if item.category in {"closed_or_expired", "hidden_application"} else "review_needed"} if unresolved_issuehunt or unresolved_superteam else {}),
+                            **({"classification_reasons": list(dict.fromkeys([
+                                *(reason for reason in item.classification_reasons if "Confirmed direct task" not in reason),
+                                *( ["IssueHunt funding pool does not confirm an individual payout share"] if unresolved_issuehunt else [] ),
+                                *( ["Superteam Earn bounty is competitive; no individual payout is guaranteed"] if unresolved_superteam else [] ),
+                            ]))} if unresolved_issuehunt or unresolved_superteam else {}),
+                        })
                 qualification_json = json.dumps(
                     item.model_dump(mode="json", exclude=_BASE_FIELDS), ensure_ascii=False,
                 )
-                existing = conn.execute(
-                    "SELECT id FROM opportunities WHERE source = ? AND external_id = ?",
-                    (item.source, item.external_id),
-                ).fetchone()
 
                 conn.execute(
                     """
                     INSERT INTO opportunities (
                         source, external_id, kind, title, url, repo_or_company,
                         language, reward_usd, hourly_usd, competition_count,
-                        created_at, raw_json, status, priority_score,
+                        created_at, raw_json, status, priority_score, notified_at,
                         category, qualification_json, canonical_url
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source, external_id) DO UPDATE SET
                         title = excluded.title,
                         url = excluded.url,
@@ -224,6 +290,7 @@ class Database:
                         category = excluded.category,
                         qualification_json = excluded.qualification_json,
                         canonical_url = excluded.canonical_url,
+                        notified_at = COALESCE(opportunities.notified_at, excluded.notified_at),
                         fetched_at = datetime('now')
                     """,
                     (
@@ -241,11 +308,17 @@ class Database:
                         item.raw_json,
                         item.status,
                         item.priority_score,
+                        archived_notified_at,
                         item.category,
                         qualification_json,
                         canonical_url,
                     ),
                 )
+                if archived is not None and archived["source"] == item.source and archived["external_id"] == item.external_id:
+                    conn.execute(
+                        "DELETE FROM opportunity_archive WHERE source = ? AND external_id = ?",
+                        (archived["source"], archived["external_id"]),
+                    )
                 if canonical_url:
                     rows = conn.execute("SELECT * FROM opportunities WHERE canonical_url = ? ORDER BY id", (canonical_url,)).fetchall()
                     def original(row):
@@ -254,8 +327,11 @@ class Database:
                         except (ValueError, TypeError):
                             return False
                         return isinstance(payload, dict) and _canonical_url(str(payload.get('html_url', ''))) == canonical_url
-                    primary = next((row for row in rows if original(row)), rows[0])
-                    notified = next((row['notified_at'] for row in rows if row['notified_at']), None)
+                    primary = (
+                        next((row for row in rows if row['source'] == 'github_bounty' and original(row)), None)
+                        or next((row for row in rows if original(row)), rows[0])
+                    )
+                    notified = next((row['notified_at'] for row in rows if row['notified_at']), None) or archived_notified_at
                     for row in rows:
                         q = json.loads(row['qualification_json'])
                         q['duplicate_of'] = None if row['id'] == primary['id'] else canonical_url
@@ -321,6 +397,41 @@ class Database:
                 opp = qualify(_row_to_opportunity(row), filters)
                 payload = json.dumps(opp.model_dump(mode="json", exclude=_BASE_FIELDS), ensure_ascii=False)
                 conn.execute("UPDATE opportunities SET category = ?, qualification_json = ? WHERE id = ?", (opp.category, payload, opp.id))
+
+    def prune_non_actionable(self) -> int:
+        """Remove unstarted opportunities that fail the current qualification filters."""
+        with self.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO opportunity_archive (
+                    source, external_id, canonical_url, raw_json, qualification_json, notified_at
+                )
+                SELECT source, external_id, canonical_url, raw_json, qualification_json, notified_at
+                FROM opportunities
+                WHERE category != 'action_now'
+                    AND status = 'new'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM work_logs WHERE work_logs.opportunity_id = opportunities.id
+                    )
+                ON CONFLICT(source, external_id) DO UPDATE SET
+                    canonical_url = excluded.canonical_url,
+                    raw_json = excluded.raw_json,
+                    qualification_json = excluded.qualification_json,
+                    notified_at = COALESCE(opportunity_archive.notified_at, excluded.notified_at),
+                    archived_at = datetime('now')
+                """
+            )
+            cursor = conn.execute(
+                """
+                DELETE FROM opportunities
+                WHERE category != 'action_now'
+                    AND status = 'new'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM work_logs WHERE work_logs.opportunity_id = opportunities.id
+                    )
+                """
+            )
+            return cursor.rowcount
 
     def mark_notified(self, opp_ids: list[int]) -> int:
         """Stamp notified_at on unnotified opportunities matching opp_ids.

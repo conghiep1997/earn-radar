@@ -69,33 +69,44 @@ def _format_message(opp: Opportunity, filters: FiltersConfig | None = None) -> s
     filters = filters or FiltersConfig()
     haystack = f"{opp.title} {opp.language} {opp.repo_or_company}".lower()
     matching_stacks = [stack for stack in filters.target_stacks if stack.strip().lower() in haystack]
-    lines = [
-        f"🎯 {kind} · {source}",
-        _message_field(opp.title, 160),
-        "",
-        f"💵 {_format_pay(opp)}",
+    sections = [
+        "\n".join((
+            f"🎯 {kind} · {source}",
+            _message_field(opp.title, 160),
+        )),
+        "\n".join((
+            "💰 REWARD",
+            f"💵 {_format_pay(opp)}",
+        )),
     ]
+
+    match_lines = []
     if matching_stacks:
-        lines.append(f"Stack: {_message_field(', '.join(matching_stacks), 100)}")
+        match_lines.append(f"Stack: {_message_field(', '.join(matching_stacks), 100)}")
     elif opp.language:
         label = "Labels" if opp.source == "github_bounty" else "Tags"
-        lines.append(f"{label}: {_message_field(opp.language, 100)}")
+        match_lines.append(f"{label}: {_message_field(opp.language, 100)}")
     if opp.repo_or_company:
         project_label = "Repository" if opp.kind == "bounty" else "Company"
-        lines.append(f"{project_label}: {_message_field(opp.repo_or_company, 100)}")
+        match_lines.append(f"{project_label}: {_message_field(opp.repo_or_company, 100)}")
+    if match_lines:
+        sections.append("\n".join(("🧩 MATCH", *match_lines)))
 
-    lines.append("")
+    task_lines = []
     if opp.deliverable:
-        lines.append(f"Task: {_message_field(opp.deliverable)}")
+        task_lines.append(f"Task: {_message_field(opp.deliverable)}")
     if opp.acceptance_criteria:
-        lines.append(f"Acceptance: {_message_field(opp.acceptance_criteria)}")
+        task_lines.append(f"Acceptance: {_message_field(opp.acceptance_criteria)}")
     if opp.submission_method:
-        lines.append(f"Submit: {_message_field(opp.submission_method, 180)}")
+        task_lines.append(f"Submit: {_message_field(opp.submission_method, 180)}")
     if opp.deadline:
-        lines.append(f"Deadline: {_message_field(opp.deadline, 80)}")
+        task_lines.append(f"Deadline: {_message_field(opp.deadline, 80)}")
+    if task_lines:
+        sections.append("\n".join(("📋 TASK DETAILS", *task_lines)))
 
+    token_lines = []
     if opp.token_network:
-        lines.append(f"Network: {_message_field(opp.token_network, 60)}")
+        token_lines.append(f"Network: {_message_field(opp.token_network, 60)}")
     if opp.payout_type == "token":
         if opp.token_price_checked_at:
             checked = _message_field(opp.token_price_checked_at, 40)
@@ -106,24 +117,27 @@ def _format_message(opp: Opportunity, filters: FiltersConfig | None = None) -> s
                     if opp.token_price_usd >= 1
                     else f"${_format_number(opp.token_price_usd)} USD/{opp.currency}"
                 )
-                lines.append(f"Market quote: {price} · {provider} · checked {checked}")
+                token_lines.append(f"Market quote: {price} · {provider} · checked {checked}")
             else:
-                lines.append(f"Market quote: {provider} · checked {checked}")
+                token_lines.append(f"Market quote: {provider} · checked {checked}")
+    if token_lines:
+        sections.append("\n".join(("🪙 TOKEN DETAILS", *token_lines)))
 
     task_url = re.sub(r"\s+", "", opp.url)
-    lines.extend(["", f"Open task: {task_url}"])
-    return "\n".join(lines)
+    sections.append(f"Open task: {task_url}")
+    return "\n\n━━━━━━━━━━━━━━━━━━\n\n".join(sections)
 
 
 def _fit_message(text: str, limit: int) -> str | None:
     """Fit platform limits by shortening details while keeping the task URL whole."""
     if len(text) <= limit:
         return text
-    marker = "\n\nOpen task: "
-    if marker not in text:
+    marker = "Open task: "
+    marker_index = text.rfind(marker)
+    if marker_index < 0:
         return None
-    details, url = text.rsplit(marker, 1)
-    suffix = marker + url
+    details = text[:marker_index].rstrip()
+    suffix = "\n\n" + text[marker_index:]
     if len(suffix) >= limit:
         return None
     prefix_limit = limit - len(suffix) - 1
@@ -198,24 +212,17 @@ class Notifier:
         return False
 
     def notify_scan_status(self, *, fetched_count: int, source_errors: int = 0) -> bool:
-        """Send a silent scan status without modifying opportunity delivery state."""
+        """Send a concise silent status without modifying opportunity delivery state."""
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
         if not self.telegram_enabled or not token or not chat_id:
             return False
         if source_errors:
-            text = (
-                f"earn-radar: Scan chưa hoàn chỉnh ({source_errors} lỗi nguồn hoặc xác minh).\n"
-                f"Đã lấy {fetched_count} cơ hội; chưa có task mới đủ điều kiện để thông báo.\n"
-                "Hãy kiểm tra log scan để biết nguồn bị lỗi."
-            )
+            text = f"earn-radar: Chưa có task mới đủ điều kiện. Scan gặp {source_errors} lỗi; xem log để biết thêm."
         elif fetched_count == 0:
-            text = "earn-radar: Scan hoàn tất. Các nguồn không trả về cơ hội nào trong lần quét này."
+            text = "earn-radar: Chưa tìm thấy task mới."
         else:
-            text = (
-                f"earn-radar: Scan hoàn tất, đã lấy {fetched_count} cơ hội.\n"
-                "Chưa có task mới đủ điều kiện để thông báo; dữ liệu có thể cần xác minh hoặc đã được thông báo."
-            )
+            text = f"earn-radar: Chưa có task mới đủ điều kiện ({fetched_count} cơ hội đã quét)."
         client = self._external_client or httpx.Client(timeout=10.0, follow_redirects=False)
         try:
             return self._send_telegram(client, token, chat_id, text, silent=True)

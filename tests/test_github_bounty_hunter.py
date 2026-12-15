@@ -1,6 +1,7 @@
 """Unit tests for GitHubBountyHunter with mocked HTTP transport."""
 
 import httpx
+import pytest
 
 from earn_radar.hunters.github_bounty_hunter import (
     _SOURCE_URL_RE,
@@ -116,8 +117,8 @@ def test_github_bounty_hunter_unwraps_bounty_plaza_source_url() -> None:
 
 
 def test_reward_parser_context_currency_and_mirror_amounts() -> None:
-    assert parse_reward_usd("[$925] Python task\nReward: 10 USDC") == 10
-    assert parse_reward_usd("Reward: 15 USDT") == 15
+    assert parse_reward_usd("[$925] Python task\nReward: 10 USDC") is None
+    assert parse_reward_usd("Reward: 15 USDT") is None
     assert parse_reward_usd("Bounty: 30 points") is None
     assert parse_reward_usd("Bounty: 1000 sats") is None
     assert parse_reward_usd("The company raised $200000") is None
@@ -137,7 +138,8 @@ def test_refresh_replaces_mirror_evidence_and_preserves_work_state() -> None:
         return httpx.Response(200, json={'title': 'Python fix', 'state': 'closed',
             'body': 'Reward: 10 USDC', 'labels': [{'name': 'python'}]})
     fresh = refresh_github_opportunity(old, httpx.Client(transport=httpx.MockTransport(handler)))
-    assert fresh.reward_usd == 10
+    assert fresh.reward_usd is None
+    assert fresh.payout_type == 'token'
     assert fresh.source_state == 'closed'
     assert fresh.status == 'in_progress'
     assert fresh.upfront_cost is None
@@ -166,3 +168,120 @@ def test_mirror_repo_is_canonical_and_state_unknown() -> None:
     assert result.repo_or_company == 'upstream/core'
     assert result.source_state == 'unknown'
     assert result.verified_at is None
+
+
+def _issue(number: int, *, labels=None) -> dict:
+    return dict(id=number, title=f'Python bounty {number}', state='open',
+                html_url=f'https://github.com/example/python/issues/{number}',
+                repository_url='https://api.github.com/repos/example/python',
+                body='Reward: $10', labels=labels or [], created_at='2026-12-14T00:00:00Z')
+
+
+def test_pagination_discovers_older_issues_and_deduplicates_searches() -> None:
+    calls = []
+
+    def handler(request):
+        query, page = request.url.params['q'], int(request.url.params['page'])
+        calls.append((query, page, request.url.params['sort']))
+        batches = [[_issue(1), _issue(2)], [_issue(2), _issue(3)]]
+        return httpx.Response(200, json={'items': batches[page - 1], 'total_count': 3})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=['bounty'], queries=['"algora.io" in:body'],
+                                    per_page=2, max_pages=2, client=client)
+        rows = hunter.fetch()
+    assert {row.external_id for row in rows} == {'1', '2', '3'}
+    assert len(calls) == 4
+    assert all(sort == 'updated' for _, _, sort in calls)
+    assert all(query.startswith('is:issue is:open ') for query, _, _ in calls)
+    assert not hunter.errors
+
+
+def test_text_search_finds_bounty_without_discovery_label() -> None:
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params['q'])
+        return httpx.Response(200, json={'items': [_issue(7)]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        rows = GitHubBountyHunter(labels=[], queries=['bounty USDC in:title,body'], client=client).fetch()
+    assert seen == ['is:issue is:open bounty USDC in:title,body']
+    assert [row.external_id for row in rows] == ['7']
+
+
+@pytest.mark.parametrize('response', [
+    httpx.Response(503),
+    httpx.Response(200, json={'items': [_issue(10)], 'incomplete_results': True}),
+    httpx.Response(200, json={'items': {}}),
+    httpx.Response(200, json={'items': [None]}),
+    httpx.Response(200, json={'items': [{'title': 42, 'html_url': 'https://github.com/a/b/issues/1'}]}),
+])
+def test_failed_query_page_stops_but_other_queries_continue(response) -> None:
+    calls = []
+
+    def handler(request):
+        query, page = request.url.params['q'], int(request.url.params['page'])
+        calls.append((query, page))
+        if 'label:' in query and page == 2:
+            return response
+        if 'label:' in query:
+            return httpx.Response(200, json={'items': [_issue(1)]})
+        return httpx.Response(200, json={'items': [_issue(9)], 'total_count': 1})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=['bounty'], queries=['bounty USD'],
+                                    per_page=1, max_pages=3, client=client)
+        rows = hunter.fetch()
+    incomplete_page = response.status_code == 200 and response.json().get('incomplete_results') is True
+    expected_ids = {'1', '9', '10'} if incomplete_page else {'1', '9'}
+    assert {row.external_id for row in rows} == expected_ids
+    assert len(hunter.errors) == 1
+    assert 'page 2' in hunter.errors[0]
+    assert len(calls) == 3
+
+
+def test_request_budget_and_open_issue_guard() -> None:
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        closed = _issue(2)
+        closed['state'] = 'closed'
+        pull_request = _issue(3)
+        pull_request['pull_request'] = {}
+        return httpx.Response(200, json={'items': [_issue(1), closed, pull_request]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=['bounty USD', 'bounty USD'],
+                                    per_page=3, max_pages=2, client=client)
+        rows = hunter.fetch()
+    assert len(calls) == 2
+    assert [row.external_id for row in rows] == ['1']
+
+
+@pytest.mark.parametrize('options', [{'per_page': 101}, {'max_pages': 11}, {'max_pages': 0}])
+def test_hunter_rejects_unbounded_search_options(options) -> None:
+    with pytest.raises(ValueError):
+        GitHubBountyHunter(**options)
+
+
+@pytest.mark.parametrize('status', [403, 429])
+def test_rate_limit_aborts_remaining_queries_and_resets_on_next_fetch(status) -> None:
+    calls = []
+    limited = True
+
+    def handler(request):
+        calls.append(request)
+        if limited:
+            return httpx.Response(status)
+        return httpx.Response(200, json={'items': [_issue(9)]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=['bounty', 'paid'], queries=['bounty USD'], client=client)
+        assert hunter.fetch() == []
+        assert len(calls) == 1 and len(hunter.errors) == 1
+        limited = False
+        assert len(hunter.fetch()) == 1
+        assert len(calls) == 4
+        assert not hunter.errors

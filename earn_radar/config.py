@@ -23,7 +23,9 @@ class FiltersConfig(BaseModel):
 class GitHubBountySourceConfig(BaseModel):
     enabled: bool = True
     labels: list[str] = Field(default_factory=lambda: ["bounty", "paid", "reward"])
-    per_page: int = Field(default=20, ge=1, le=100)
+    per_page: int = Field(default=50, ge=1, le=100)
+    max_pages: int = Field(default=2, ge=1, le=10)
+    queries: list[str] = Field(default_factory=list, max_length=20)
 
 
 class RemoteJobSourceConfig(BaseModel):
@@ -34,8 +36,26 @@ class RemoteJobSourceConfig(BaseModel):
     limit_per_provider: int = Field(default=20, ge=1, le=100)
 
 
+class OpireBoardSourceConfig(BaseModel):
+    enabled: bool = False
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class IssueHuntSourceConfig(BaseModel):
+    enabled: bool = False
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class SuperteamEarnSourceConfig(BaseModel):
+    enabled: bool = False
+    limit: int = Field(default=20, ge=1, le=100)
+
+
 class SourcesConfig(BaseModel):
     github_bounty: GitHubBountySourceConfig = Field(default_factory=GitHubBountySourceConfig)
+    opire_board: OpireBoardSourceConfig = Field(default_factory=OpireBoardSourceConfig)
+    issuehunt: IssueHuntSourceConfig = Field(default_factory=IssueHuntSourceConfig)
+    superteam_earn: SuperteamEarnSourceConfig = Field(default_factory=SuperteamEarnSourceConfig)
     remote_job: RemoteJobSourceConfig = Field(default_factory=RemoteJobSourceConfig)
 
 

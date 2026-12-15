@@ -29,6 +29,7 @@ class Opportunity(BaseModel):
     priority_score: float = Field(default=0.0, ge=0.0, le=100.0)
     category: Literal["action_now", "hidden_application", "review_needed", "closed_or_expired"] = "review_needed"
     reward_amount: float | None = Field(default=None, ge=0.0)
+    funding_pool_usd: float | None = Field(default=None, ge=0.0)
     currency: str = ""
     payout_type: str = "unknown"
     reward_confirmed: bool = False

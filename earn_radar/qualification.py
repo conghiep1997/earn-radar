@@ -51,16 +51,34 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
     if not parsed:
         return None, '', 'unknown', False
     amount, currency = parsed[0]
-    paid_in = re.findall(r'paid in ([A-Za-z0-9]+)', text, re.I)
-    paid_in += [unit for line in candidates for unit in re.findall(r'\bin ([A-Za-z0-9]+)\b', line, re.I)]
+    paid_in = re.findall(r'paid in ([A-Z][A-Z0-9]{1,9})\b', text, re.I)
     paid_in += [unit for line in candidates for unit in re.findall(r'(?:\$|USD)\s*\d[\d,.]*[kKmM]?\s+([A-Z]{2,10})\b', line)]
+    paid_in += [unit for line in candidates for unit in re.findall(
+        r'(?:\$|USD)\s*\d[\d,.]*[kKmM]?\s+in\s+(?!a\b|an\b|the\b|this\b|that\b|our\b|your\b)([A-Z][A-Z0-9]{1,9})\b',
+        line, re.I,
+    )]
+    paid_in += [unit for line in candidates for unit in re.findall(
+        r'(?:\$|USD)\s*\d[\d,.]*[kKmM]?\s*[([{]?\s*(USDC|USDT)\b', line, re.I,
+    )]
+    for line in lines:
+        normalized = line.replace('**', '').replace('__', '')
+        normalized = re.sub(r'^\s*[-*]\s*', '', normalized).strip()
+        field = re.match(r'(?:payment(?: currency)?|payout(?: currency)?|currency|token)\s*:\s*(.+)$', normalized, re.I)
+        if field:
+            value = field.group(1).strip()
+            settlement_unit = re.match(r'(?:\$\s*\d[\d,.]*\s*)?([A-Za-z][A-Za-z0-9]{1,9})\b', value)
+            if settlement_unit:
+                paid_in.append(settlement_unit.group(1))
+    paid_in = [unit.upper() for unit in paid_in]
+    if currency == 'USD' and paid_in and paid_in[0] in {'USDC', 'USDT'}:
+        currency = paid_in[0]
     if any(re.search(r'winning|/(?:year|yr)|per (?:year|annum)', line, re.I) for line in candidates):
         return amount, currency, 'unknown', False
-    uncertain = any(unit.upper() not in {'USD', 'USDC', 'USDT'} for unit in paid_in) or bool(_UNCERTAIN.search(text)) or bool(re.search(r'only the best|in (?:ETH|BTC|tokens)', text, re.I)) or any(
+    uncertain = len(set(paid_in)) > 1 or any(unit not in {'USD', 'USDC', 'USDT'} for unit in paid_in) or bool(_UNCERTAIN.search(text)) or bool(re.search(r'only the best|in (?:ETH|BTC|tokens)', text, re.I)) or any(
         re.search(r'\b(?:no (?:reward|bounty)|(?:points?|sats?|CAD|AUD|EUR|GBP)|in tokens?)\b|\d\s*[-\u2013\u2014]\s*\d', line, re.I)
         for line in candidates
     ) or any(re.search(r'/month|/week|/day|per (?:month|week|day)|\d+\s*(?:to|[-\u2013\u2014])\s*\$?\d+', line, re.I) for line in candidates)
-    payout = 'contest' if uncertain else ('fixed' if currency in {'USD', 'USDC', 'USDT'} else 'token')
+    payout = 'contest' if uncertain else ('fixed' if currency == 'USD' else 'token')
     if payout == 'token' and any(re.search(r'/\s*h\b|/\s*h(?:ou)?r|per hour|hourly', line, re.I) for line in candidates):
         return amount, currency, 'unknown', False
     if payout == 'fixed' and any(re.search(r'(?:/\s*h(?:ou)?r|per hour)', line, re.I) for line in candidates):
@@ -82,6 +100,16 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
+    issuehunt = payload.get('issuehunt')
+    if not isinstance(issuehunt, dict) or issuehunt.get('funded') is not True:
+        issuehunt = None
+    if issuehunt is not None:
+        try:
+            pool_amount = float(issuehunt.get('pool_usd'))
+        except (TypeError, ValueError):
+            pool_amount = 0.0
+        if math.isfinite(pool_amount) and pool_amount > 0:
+            result.funding_pool_usd = pool_amount
     body = str(payload.get('body') or payload.get('description') or payload.get('text') or payload.get('comment_text') or '')
     if opp.kind == 'job':
         from bs4 import BeautifulSoup
@@ -93,7 +121,7 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     amount, currency, payout, confirmed = parse_reward(text)
     result.reward_amount, result.currency = amount, currency
     result.payout_type, result.reward_confirmed = payout, confirmed
-    result.reward_usd = amount if confirmed and payout == 'fixed' and currency in {'USD', 'USDC', 'USDT'} else None
+    result.reward_usd = amount if confirmed and payout == 'fixed' and currency == 'USD' else None
     result.hourly_usd = amount if confirmed and payout == 'hourly' else None
     if result.kind == 'job':
         # Job feeds often publish pay in a separate structured field. Re-read
@@ -132,6 +160,12 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
             result.hourly_usd = None
     result.token_network = _field(body, r'token network|asset platform|network')
     result.token_contract = _field(body, r'token contract|contract address|contract')
+    explicit_stack = _field(body, r'tech stack|technologies|languages?|stack')
+    if explicit_stack:
+        explicit_stack = re.split(r'[.;\n]', explicit_stack, maxsplit=1)[0]
+        result.language = ', '.join(dict.fromkeys(
+            value.strip().casefold() for value in explicit_stack.split(',') if value.strip()
+        ))
     networks = re.findall(r'^\s*(?:[-*]\s*)?(?:\*\*)?(?:token network|asset platform|network)(?:\*\*)?\s*:\s*(.+)$', body, re.I | re.M)
     if len({n.strip().lower() for n in networks}) > 1 or re.search(r'\btestnet\b|\bsepolia\b|\bdevnet\b', text, re.I):
         result.reward_confirmed = False
@@ -150,7 +184,10 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     result.deliverable = _field(body, r'deliverable|task|scope')
     result.acceptance_criteria = _field(body, r'acceptance criteria|acceptance|definition of done')
     result.submission_method = _field(body, r'submission|submit|how to submit')
-    result.deadline = _field(body, r'deadline|submissions close') or None
+    result.deadline = (
+        str(payload.get('deadline')) if opp.source == 'superteam_earn' and payload.get('deadline')
+        else _field(body, r'deadline|submissions close') or None
+    )
     # Negative assertions must be explicit; positive requirements take precedence.
     result.requires_application = False if re.search(r'\b(?:no (?:application|CV|resume)(?: required)?(?![ \t]+fee)|no hiring process|start directly)\b', text, re.I) else None
     result.requires_interview = False if re.search(r'\bno (?:live |spoken )?interviews?\b', text, re.I) else None
@@ -163,8 +200,16 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     result.upfront_cost = False if no_fee else None
     fee_text = _NO_UPFRONT_RE.sub('', text)
     fee_evidence = re.search(
-        r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|costs? \$|'
-        r'(?:must )?(?:purchase|buy) (?:API )?credits|must (?:deposit|purchase|buy|pay)|'
+        r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|mandatory charge|costs? \$|'
+        r'(?:must )?(?:purchase|buy) (?:API )?credits|(?:purchase|buy) (?:a )?(?:paid )?(?:API )?(?:subscription|access|service)|'
+        r'(?:requires?|must)\s+(?:you\s+to\s+)?(?:purchase|purchasing|buy|buying)\s+(?:a\s+)?(?:paid\s+)?(?:API\s+)?(?:subscription|access|service)|'
+        r'(?:requires?|must)\s+(?:a\s+)?(?:real\s+)?paid\s+(?:API|gateway|service|account|subscription|access)\b|'
+        r'(?:a\s+)?paid\s+(?:account|API key|subscription|service|gateway|access)\s+(?:is\s+)?required|must (?:deposit|purchase|buy|pay)|'
+        r'(?:need|have)\s+to\s+pay\s+(?:\$\s*)?\d[^.\n]{0,50}\b(?:before|to start|for testing|to submit)|'
+        r'(?:pay|cover|paying|covering)\s+(?:a\s+)?(?:mandatory\s+)?(?:\$\s*)?\d[^.\n]{0,50}\b(?:before|to start|unlock|for testing|to submit)|'
+        r'(?:contributors?|participants?|workers?|applicants?)\s+(?:must\s+)?(?:pay|cover)\b[^.\n]{0,70}\b(?:charge|cost|fee|\$|USD)\b|'
+        r'paid\s+[\w -]{0,35}(?:account|subscription|service|API key)\s+(?:is\s+)?(?:required|mandatory)|'
+        r'(?:must|need to|have to)\s+(?:use|subscribe to)\s+(?:a\s+)?paid\b|'
         r'requires? (?:a )?(?:deposit|payment|paid API|credits)|'
         r'(?:may|might|could|can|will|must)\s+(?:also\s+)?require\s+(?:a )?(?:payment|fee|deposit|paid access|subscription|credits)|'
         r'on-chain (?:fee|cost))\b',
@@ -216,6 +261,16 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
     reasons: list[str] = []
     current = now or datetime.now(timezone.utc)
     expiry = _date(opp.deadline)
+    try:
+        payload = json.loads(opp.raw_json)
+    except (ValueError, TypeError):
+        payload = {}
+    labels = payload.get('labels', []) if isinstance(payload, dict) else []
+    labels = [str(label.get('name', '') if isinstance(label, dict) else label).strip().casefold() for label in labels]
+    if 'paid' in labels:
+        result.category = 'closed_or_expired'
+        result.classification_reasons = ['Source marks this bounty paid']
+        return result
     if opp.source_state == 'closed' or (expiry and expiry <= current):
         result.category = 'closed_or_expired'
         result.classification_reasons = ['Source closed or deadline expired']
@@ -230,6 +285,19 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
         return result
     if opp.duplicate_of:
         reasons.append('Duplicate canonical issue')
+    if opp.funding_pool_usd is not None and opp.funding_pool_usd > 0:
+        try:
+            issuehunt_meta = json.loads(opp.raw_json).get('issuehunt', {})
+        except (ValueError, TypeError, AttributeError):
+            issuehunt_meta = {}
+        if not isinstance(issuehunt_meta, dict) or issuehunt_meta.get('share_confirmed') is not True:
+            reasons.append('IssueHunt funding pool does not confirm an individual payout share')
+    try:
+        superteam_meta = json.loads(opp.raw_json).get('superteam_earn', {})
+    except (ValueError, TypeError, AttributeError):
+        superteam_meta = {}
+    if isinstance(superteam_meta, dict) and superteam_meta.get('competitive') is True:
+        reasons.append('Superteam Earn bounty is competitive; no individual payout is guaranteed')
     token = opp.payout_type == 'token'
     if not opp.reward_confirmed or opp.payout_type not in {'fixed', 'hourly', 'token'}:
         reasons.append('Payout is not confirmed compensation')
@@ -252,23 +320,80 @@ def qualify(opp: Opportunity, filters: FiltersConfig, *, now: datetime | None = 
                 or volume < max(100000, calculated * 1000)
                 or opp.reward_usd is None or not math.isclose(opp.reward_usd, calculated, rel_tol=1e-9)):
             reasons.append('Token identity, current USD quote or liquidity unverified')
-    elif opp.currency not in {'USD', 'USDC', 'USDT'}:
-        reasons.append('Currency requires token verification')
+    elif opp.payout_type in {'fixed', 'hourly'} and opp.currency != 'USD':
+        reasons.append('Currency missing or requires token verification')
     value = opp.hourly_usd if opp.payout_type == 'hourly' else opp.reward_usd
     threshold = filters.min_hourly_usd if opp.payout_type == 'hourly' else filters.min_bounty_usd
     if value is None or value < threshold:
         reasons.append('Missing payout or below minimum')
     if opp.reward_amount is None or (not token and value is not None and opp.reward_amount != value):
         reasons.append('Payout amount is inconsistent')
-    haystack = f'{opp.title} {opp.language} {opp.repo_or_company}'.lower()
-    if not any(stack.strip().lower() in haystack for stack in filters.target_stacks if stack.strip()):
+    body = str(payload.get('body') or payload.get('description') or '') if isinstance(payload, dict) else ''
+    github_issue = bool(re.fullmatch(r'https://github\.com/[^/]+/[^/]+/issues/\d+/?', opp.url))
+    body_scope = re.sub(
+        r'^\s*(?:[-*]\s*)?(?:\*\*)?(?:reward|bounty|payment|payout|no upfront costs?|no fees?|no deposit|free to submit)(?:\*\*)?\s*:?.*$',
+        '', body, flags=re.I | re.M,
+    )
+    substantive_scope = len(re.sub(r'\W', '', body_scope)) >= 30
+    has_actionable_work = bool(re.search(
+        r'\b(?:add|build|change|create|debug|document|fix|implement|improve|investigate|migrate|port|remove|repair|resolve|support|test|update|write)\b',
+        f'{opp.title} {body_scope}', re.I,
+    ))
+    haystack = f'{opp.title} {opp.language} {opp.repo_or_company} {body}'.lower()
+    explicit_stack = _field(body, r'tech stack|technologies|languages?|stack')
+    if explicit_stack:
+        # An explicit task stack takes priority over incidental mentions of the
+        # source implementation (e.g. porting Python code to Rust).
+        haystack = re.split(r'[.;\n]', explicit_stack, maxsplit=1)[0].lower()
+    positive_stack = False
+    for stack in filters.target_stacks:
+        stack = stack.strip().lower()
+        if not stack:
+            continue
+        term = re.escape(stack)
+        occurrences = list(re.finditer(rf'(?<![a-z0-9]){term}(?![a-z0-9])', haystack, re.I))
+        if not occurrences:
+            continue
+        # Explicit instructions against a stack invalidate that stack match,
+        # even when it also appears in a title or repository label.
+        negated = bool(re.search(
+            rf'\b(?:do not|don.t|must not|should not|avoid|without|no)\s+(?:use\s+)?(?:\w+\s+){{0,2}}{term}\b',
+            body, re.I,
+        ) or re.search(rf'\b{term}\s+(?:is\s+)?(?:not allowed|prohibited|forbidden)\b', body, re.I)
+            or re.search(rf'\b{term}\s+(?:must|should)\s+not\s+be\s+used\b', body, re.I)
+            or re.search(rf'\b{term}\s+(?:is\s+)?not\s+(?:permitted|allowed|supported)\b', body, re.I))
+        if not negated:
+            positive_stack = True
+            break
+    if not positive_stack:
         reasons.append('No matching target stack')
-    for value, label in [(opp.requires_application, 'Application requirement'), (opp.requires_interview, 'Interview requirement'), (opp.upfront_cost, 'Upfront cost')]:
+    checks = [(result.upfront_cost, 'Upfront cost')]
+    if opp.kind == 'job':
+        checks = [
+            (opp.requires_application, 'Application requirement'),
+            (opp.requires_interview, 'Interview requirement'),
+            *checks,
+        ]
+    for value, label in checks:
         if value is not False:
             reasons.append(f'{label} present or unknown')
-    for value, label in [(opp.deliverable, 'Deliverable'), (opp.acceptance_criteria, 'Acceptance criteria'), (opp.submission_method, 'Submission method')]:
-        if not value.strip():
-            reasons.append(f'{label} missing')
+    if github_issue:
+        # The issue body is the scope; the conventional contribution path is a PR.
+        if (not (substantive_scope and has_actionable_work)
+                and not (opp.deliverable.strip() and opp.acceptance_criteria.strip() and opp.submission_method.strip())):
+            reasons.append('Task description missing')
+        assignees = payload.get('assignees', []) if isinstance(payload, dict) else []
+        if ('claimed' in labels or 'assigned' in labels or 'in progress' in labels
+                or bool(assignees)
+                or re.search(r'\b(?:already claimed|already assigned|work has started|in progress by|placeholder only|details? (?:will|to) be announced|reserved for (?:our )?(?:internal|core) team|internal team only|core team only)\b', body, re.I)):
+            reasons.append('Issue is claimed, reserved, or lacks published task details')
+        if (re.search(r'\b(?:do not|don.t|no)\s+(?:submit|open|send)\s+(?:a\s+)?(?:PR|pull requests?|patch(?:es)?)\b', body, re.I)
+                or re.search(r'\bno\s+(?:external|outside|community)\s+(?:PRs?|pull requests?)\s+(?:(?:are|will be)\s+)?(?:accepted|allowed|considered|reviewed)\b', body, re.I)):
+            reasons.append('Issue does not accept a pull request')
+    else:
+        for value, label in [(opp.deliverable, 'Deliverable'), (opp.acceptance_criteria, 'Acceptance criteria'), (opp.submission_method, 'Submission method')]:
+            if not value.strip():
+                reasons.append(f'{label} missing')
     if opp.source_state != 'open':
         reasons.append('Open state unverified')
     verified = _date(opp.verified_at)

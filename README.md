@@ -23,15 +23,33 @@ earn-radar list --kind bounty --limit 10
 - `earn-radar mark-paid <id> --usd 150` — Mark as won and record USD earned.
 - `earn-radar stats` — Show win rate and effective USD/hour per source.
 
+## Discovery sources
+
+`config.yaml` enables GitHub issue search, Opire's public bounty board, and IssueHunt's funded-issue board. GitHub searches include Python, TypeScript and n8n bounty text, USD/stablecoin payouts, Algora/Opire references, and the bounty/paid/reward labels. Text queries run before broad labels. Results are ordered by recent updates so older tasks with renewed activity can be discovered. Provider names or labels alone do not establish funding or eligibility.
+
+Each GitHub query fetches up to `per_page × max_pages` rows (default 50 × 2), bounded by GitHub's 1,000-result search cap. Duplicate issue IDs across queries/pages are merged. HTTP 403/429 stops further search requests for that scan and reports a partial result instead of hammering the API. Authentication via `GITHUB_TOKEN` is recommended; GitHub rate limits still apply.
+
+The Opire board supplies up to 20 canonical GitHub issue links per scan. Each original issue is fetched again for its current state and terms; board amounts and availability are never copied as confirmed evidence. The canonical GitHub issue ID is shared across sources to update one record and prevent missed or duplicate alerts. Verification stops on GitHub rate limits. Closed upstream issues remain closed even if still advertised by the board. Unreadable/changed pages and failed issue verification produce scan warnings. Opire payments are arranged by bounty creators after acceptance, so a listing is not proof of escrow or payment.
+
+IssueHunt supplies up to 20 funded issue candidates per scan. The board's USD amount is a funding pool, not an individual payout: IssueHunt terms allow the maintainer to determine the contributor share. Listings without a confirmed individual payout are filtered out rather than added to the opportunity list. Each issue is refreshed from GitHub first; closed and below-$5 listings are skipped. Configure `sources.issuehunt.enabled` and `limit` to adjust discovery.
+
+Superteam Earn supplies up to 20 currently open development bounties from its public listings API. The site defines bounties as competitive submissions, so its reward amount and rank prizes are treated as a contest pool, not guaranteed individual pay. Competitive pools and entries missing a matching configured stack, current deadline, confirmed individual payout or evidence of no upfront cost are filtered out before they enter the opportunity list. Configure `sources.superteam_earn.enabled` and `limit` to adjust discovery.
+
+## Actionable-only opportunity list
+
+Scans keep only `action_now` opportunities that pass every configured qualification check. Unstarted rows that become ineligible are removed from SQLite, including the old `review_needed`, hidden-application and closed rows; records with a non-new work status or logged time are retained. The scan summary reports how many items were fetched, kept, filtered and removed. No priority score affects this filter.
+
+Scan output reports discoveries by source before canonical issue records are merged. All bounty sources still pass the same $5, stack, open-state and no-upfront-cost checks. Configure `sources.github_bounty.queries`, `max_pages`, `per_page`, and the `sources.opire_board`, `sources.issuehunt`, and `sources.superteam_earn` `enabled` and `limit` settings to adjust discovery. Remote hiring feeds remain separately configurable.
+
 ## Token bounties
 
-Fixed token bounties use a small, fixed allowlist: BTC, ETH, BNB, XRP, SOL, TRX, DOGE, ADA, LINK and LTC, plus USDT, USDC, DAI, PYUSD, USDS and FDUSD. This is a popular-asset selection, not a continuously changing market-cap ranking. Unknown tickers and contract-specific variants stay in `review_needed`.
+Token bounties, including USDT and USDC, use a small, fixed allowlist: BTC, ETH, BNB, XRP, SOL, TRX, DOGE, ADA, LINK and LTC, plus USDT, USDC, DAI, PYUSD, USDS and FDUSD. Every token payout requires a fresh USD quote and verified liquidity before it can qualify. This is a popular-asset selection, not a continuously changing market-cap ranking. Unknown tickers and contract-specific variants stay in `review_needed`.
 
-The published token quantity must convert to at least $5 using a CoinGecko quote at most 15 minutes old. The liquidity screen uses 24-hour volume of at least $100,000 and 1,000 times the bounty value; volume is a proxy, not a guaranteed execution price. API failures, stale quotes, testnet tokens, required gas/deposits/staking or unclear terms stay in review. Existing explicit USD/USDC/USDT fixed-price behavior remains supported; other allowlisted assets use market verification. Hourly token amounts remain for review. Alerts show the original quantity, estimated USD value and quote time.
+The published token quantity must convert to at least $5 using a CoinGecko quote at most 15 minutes old. The liquidity screen uses 24-hour volume of at least $100,000 and 1,000 times the bounty value; volume is a proxy, not a guaranteed execution price. API failures, stale quotes, testnet tokens, required gas/deposits/staking or unclear terms stay in review. USDC and USDT amounts, including dollar-prefixed listings, use the same market verification as other allowlisted assets. Hourly token amounts remain for review. Alerts show the original quantity, estimated USD value and quote time.
 
 ## Scheduled scans and notification history
 
-When no new qualifying task is waiting for notification, the scan sends one silent Telegram status (`disable_notification: true`). It distinguishes empty source results, fetched opportunities that need review or were already notified, and source or verification errors. Status messages are excluded from opportunity alert counts and do not mark tasks as notified. Telegram must be enabled with credentials and at least one source enabled.
+When no new qualifying task is waiting for notification, the scan sends one short, silent Telegram status (`disable_notification: true`), such as “earn-radar: Chưa tìm thấy task mới.” The message remains visible in chat without an alert sound. Scan errors are called out briefly. Status messages are excluded from opportunity alert counts and do not mark tasks as notified. Telegram must be enabled with credentials and at least one source enabled.
 
 The main-branch workflow serializes scans and restores SQLite history from GitHub Actions cache before scanning. Each run saves a new cache snapshot, including successful notification timestamps, so later runs update existing opportunities and skip delivered alerts. Re-running the same workflow attempt also saves a distinct snapshot. PR CI runs tests without sending notifications.
 

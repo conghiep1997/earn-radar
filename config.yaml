@@ -22,7 +22,25 @@ sources:
       - bounty
       - paid
       - reward
-    per_page: 20
+    per_page: 50
+    max_pages: 2
+    queries:
+      - 'bounty python in:title,body'
+      - 'bounty typescript in:title,body'
+      - 'bounty n8n in:title,body'
+      - 'bounty USD in:title,body'
+      - 'bounty USDT in:title,body'
+      - '"algora.io" in:body'
+      - '"opire.dev" in:body'
+  opire_board:
+    enabled: true
+    limit: 20
+  issuehunt:
+    enabled: true
+    limit: 20
+  superteam_earn:
+    enabled: true
+    limit: 20
   remote_job:
     enabled: false
     providers:
