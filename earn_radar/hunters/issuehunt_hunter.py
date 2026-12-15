@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 
 from earn_radar.hunters.base import BaseHunter, Opportunity
 from earn_radar.hunters.github_bounty_hunter import (
-    GitHubVerificationError, refresh_github_opportunity, verification_summary,
+    GitHubPullRequestCandidate, GitHubVerificationError, refresh_github_opportunity, verification_summary,
 )
 
 BOARD_URL = "https://oss.issuehunt.io/issues"
@@ -109,6 +109,8 @@ class IssueHuntHunter(BaseHunter):
                     )
                     try:
                         verified = refresh_github_opportunity(candidate, client)
+                    except GitHubPullRequestCandidate:
+                        continue
                     except ValueError as exc:
                         self.errors.append(f"IssueHunt issue could not be verified ({verification_summary(exc)}): {url}")
                         if isinstance(exc, GitHubVerificationError) and exc.status_code in {403, 429}:

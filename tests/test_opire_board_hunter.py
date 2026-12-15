@@ -66,6 +66,18 @@ def test_opire_rejects_redirect_outside_github_api(monkeypatch):
         assert 'HTTP 301' in hunter.errors[0]
 
 
+def test_opire_skips_pull_request_mislabeled_as_issue():
+    def handler(request):
+        if str(request.url) == BOARD_URL:
+            return httpx.Response(200, text='https://github.com/acme/python/issues/3')
+        return httpx.Response(200, json={'id': 3, 'state': 'open', 'pull_request': {}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = OpireBoardHunter(client=client)
+        assert hunter.fetch() == []
+        assert hunter.errors == []
+
+
 def test_github_rate_limit_stops_opire_candidate_verification():
     calls = []
 

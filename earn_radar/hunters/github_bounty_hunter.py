@@ -198,6 +198,10 @@ class GitHubVerificationError(ValueError):
         self.status_code = status_code
 
 
+class GitHubPullRequestCandidate(GitHubVerificationError):
+    """GitHub returned a pull request through its issues endpoint."""
+
+
 def verification_summary(exc: ValueError) -> str:
     if isinstance(exc, GitHubVerificationError) and exc.status_code is not None:
         return f'HTTP {exc.status_code}'
@@ -240,7 +244,9 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
             redirected = True
         response.raise_for_status()
         payload = response.json()
-        if not isinstance(payload, dict) or payload.get('state') not in {'open', 'closed'} or 'pull_request' in payload:
+        if isinstance(payload, dict) and 'pull_request' in payload:
+            raise GitHubPullRequestCandidate('GitHub returned a pull request instead of an issue')
+        if not isinstance(payload, dict) or payload.get('state') not in {'open', 'closed'}:
             raise ValueError("GitHub issue response is missing a valid issue state")
         canonical_url = opp.url
         if redirected:

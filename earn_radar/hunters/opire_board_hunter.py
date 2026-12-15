@@ -8,7 +8,7 @@ import httpx
 
 from earn_radar.hunters.base import BaseHunter, Opportunity
 from earn_radar.hunters.github_bounty_hunter import (
-    GitHubVerificationError, refresh_github_opportunity, verification_summary,
+    GitHubPullRequestCandidate, GitHubVerificationError, refresh_github_opportunity, verification_summary,
 )
 
 BOARD_URL = 'https://app.opire.dev/home'
@@ -47,6 +47,8 @@ class OpireBoardHunter(BaseHunter):
                     # Never inherit board money/OPEN claims: this retrieves current
                     # issue state and published terms via GitHub's canonical API.
                     results.append(refresh_github_opportunity(candidate, client))
+                except GitHubPullRequestCandidate:
+                    continue
                 except ValueError as exc:
                     self.errors.append(f'Opire candidate could not be verified ({verification_summary(exc)}): {url}')
                     if isinstance(exc, GitHubVerificationError) and exc.status_code in {403, 429}:
