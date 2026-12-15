@@ -40,6 +40,7 @@ def test_unverifiable_board_issue_is_not_returned_as_actionable():
         hunter = OpireBoardHunter(client=client)
         assert hunter.fetch() == []
         assert len(hunter.errors) == 1
+        assert 'HTTP 404' in hunter.errors[0]
 
 
 def test_changed_or_unavailable_board_is_reported():
@@ -48,6 +49,21 @@ def test_changed_or_unavailable_board_is_reported():
             hunter = OpireBoardHunter(client=client)
             assert hunter.fetch() == []
             assert hunter.errors
+
+
+def test_opire_rejects_redirect_outside_github_api(monkeypatch):
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+
+    def handler(request):
+        if str(request.url) == BOARD_URL:
+            return httpx.Response(200, text='https://github.com/acme/python/issues/1')
+        assert request.url.host == 'api.github.com'
+        return httpx.Response(301, headers={'Location': 'https://example.org/repositories/10/issues/1'})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        hunter = OpireBoardHunter(client=client)
+        assert hunter.fetch() == []
+        assert 'HTTP 301' in hunter.errors[0]
 
 
 def test_github_rate_limit_stops_opire_candidate_verification():

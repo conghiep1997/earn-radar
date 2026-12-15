@@ -198,6 +198,12 @@ class GitHubVerificationError(ValueError):
         self.status_code = status_code
 
 
+def verification_summary(exc: ValueError) -> str:
+    if isinstance(exc, GitHubVerificationError) and exc.status_code is not None:
+        return f'HTTP {exc.status_code}'
+    return 'request failed or issue data was invalid'
+
+
 def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = None) -> Opportunity:
     """Fetch the canonical issue and replace all stale qualification evidence.
 
@@ -215,11 +221,34 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        response = connection.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{number}", headers=headers)
+        response = connection.get(
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{number}", headers=headers, follow_redirects=False,
+        )
+        redirected = False
+        for _ in range(3):
+            if not response.has_redirect_location:
+                break
+            try:
+                location = response.url.join(response.headers['Location'])
+            except httpx.InvalidURL as exc:
+                raise GitHubVerificationError('Invalid GitHub issue redirect', status_code=response.status_code) from exc
+            if (location.scheme != 'https' or location.host != 'api.github.com'
+                    or location.port not in {None, 443} or location.userinfo
+                    or not re.fullmatch(r'/(?:repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|repositories/\d+)/issues/\d+', location.path)):
+                raise GitHubVerificationError('Unexpected GitHub issue redirect', status_code=response.status_code)
+            response = connection.get(location, headers=headers, follow_redirects=False)
+            redirected = True
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict) or payload.get('state') not in {'open', 'closed'} or 'pull_request' in payload:
             raise ValueError("GitHub issue response is missing a valid issue state")
+        canonical_url = opp.url
+        if redirected:
+            canonical_url = payload.get('html_url')
+            canonical = _ISSUE_URL.fullmatch(canonical_url) if isinstance(canonical_url, str) else None
+            if canonical is None:
+                raise ValueError('Redirected issue is missing a canonical GitHub URL')
+            owner, repo, number = canonical.groups()
         raw_payload = dict(payload)
         try:
             candidate_metadata = json.loads(opp.raw_json).get('issuehunt')
@@ -229,7 +258,7 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
             raw_payload['issuehunt'] = candidate_metadata
         fresh = Opportunity(
             id=opp.id, source=opp.source, external_id=str(payload.get('id') or opp.external_id), kind=opp.kind,
-            title=payload.get('title') or opp.title, url=opp.url,
+            title=payload.get('title') or opp.title, url=canonical_url,
             repo_or_company=f"{owner}/{repo}",
             language=", ".join(label.get('name', '') for label in payload.get('labels', []) if isinstance(label, dict)),
             created_at=payload.get('created_at') or opp.created_at,
@@ -238,8 +267,13 @@ def refresh_github_opportunity(opp: Opportunity, client: httpx.Client | None = N
         result = extract_evidence(fresh)
         result.verified_at = datetime.now(timezone.utc).isoformat()
         return result
+    except GitHubVerificationError:
+        raise
     except httpx.HTTPStatusError as exc:
-        raise GitHubVerificationError("Unable to verify current GitHub issue terms/state",
+        detail = "Unable to verify current GitHub issue terms/state"
+        if retry_after := exc.response.headers.get('Retry-After'):
+            detail += f' (Retry-After: {retry_after})'
+        raise GitHubVerificationError(detail,
                                       status_code=exc.response.status_code) from exc
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         raise GitHubVerificationError("Unable to verify current GitHub issue terms/state") from exc
