@@ -15,7 +15,7 @@ earn-radar list --kind bounty --limit 10
 
 - `earn-radar scan` — Fetch sources, classify opportunities, store them idempotently, and alert only for confirmed actionable work.
 - `earn-radar list` — Show actionable work by default. Use `--category review_needed`, `--category closed_or_expired`, `--category all`, or `--show-hidden` to inspect other groups.
-- Qualification requires confirmed bounty payout of at least $5 or hourly pay of at least $5/hour, a matching configured target stack, explicit deliverable, acceptance and submission terms, verified open status, and clear evidence of no upfront cost.
+- Qualification requires confirmed bounty payout of at least $1 or hourly pay of at least $5/hour, a matching configured target stack, explicit deliverable, acceptance and submission terms, verified open status, and clear evidence of no upfront cost.
 - Job feeds count only explicit hourly pay; for a stated range, the lower rate is used. Annual or ambiguous salaries do not qualify as hourly pay. The `remote_job` source is disabled in `config.yaml`; when enabled, listings with required or unknown application/interview steps stay in `hidden_application`.
 - `earn-radar prep-bounty <id>` — Create a workspace, shallow-clone the target repo, and generate `ACTION_PLAN.md`.
 - `earn-radar draft-proposal <id>` — Draft a <150-word technical proposal using `my_profile.yaml`.
@@ -33,7 +33,7 @@ Each GitHub query fetches up to `per_page × max_pages` rows (default 50 × 2), 
 
 The Opire board supplies up to 20 canonical GitHub issue links per scan. Each original issue is fetched again for its current state and terms; board amounts and availability are never copied as confirmed evidence. The canonical GitHub issue ID is shared across sources to update one record and prevent missed or duplicate alerts. Verification stops on GitHub rate limits. Closed upstream issues remain closed even if still advertised by the board. Unreadable/changed pages and failed issue verification produce scan warnings. Opire payments are arranged by bounty creators after acceptance, so a listing is not proof of escrow or payment.
 
-IssueHunt supplies up to 20 funded issue candidates per scan. The board's USD amount is a funding pool, not an individual payout: IssueHunt terms allow the maintainer to determine the contributor share. Listings without a confirmed individual payout are filtered out rather than added to the opportunity list. Each issue is refreshed from GitHub first; closed and below-$5 listings are skipped. Configure `sources.issuehunt.enabled` and `limit` to adjust discovery.
+IssueHunt supplies up to 20 funded issue candidates per scan. The board's USD amount is a funding pool, not an individual payout: IssueHunt terms allow the maintainer to determine the contributor share. Listings without a confirmed individual payout are filtered out rather than added to the opportunity list. Each issue is refreshed from GitHub first; closed and below-$1 listings are skipped. Configure `sources.issuehunt.enabled` and `limit` to adjust discovery.
 
 Superteam Earn supplies up to 20 currently open development bounties from its public listings API. The site defines bounties as competitive submissions, so its reward amount and rank prizes are treated as a contest pool, not guaranteed individual pay. Competitive pools and entries missing a matching configured stack, current deadline, confirmed individual payout or evidence of no upfront cost are filtered out before they enter the opportunity list. Configure `sources.superteam_earn.enabled` and `limit` to adjust discovery.
 
@@ -41,13 +41,13 @@ Superteam Earn supplies up to 20 currently open development bounties from its pu
 
 Scans keep only `action_now` opportunities that pass every configured qualification check. Unstarted rows that become ineligible are removed from SQLite, including the old `review_needed`, hidden-application and closed rows; records with a non-new work status or logged time are retained. The scan summary reports how many items were fetched, kept, filtered and removed. No priority score affects this filter.
 
-Scan output reports discoveries by source before canonical issue records are merged. All bounty sources still pass the same $5, stack, open-state and no-upfront-cost checks. Configure `sources.github_bounty.queries`, `max_pages`, `per_page`, and the `sources.opire_board`, `sources.issuehunt`, and `sources.superteam_earn` `enabled` and `limit` settings to adjust discovery. Remote hiring feeds remain separately configurable.
+Scan output reports discoveries by source before canonical issue records are merged. All bounty sources still pass the same $1, full-stack matching, open-state and no-upfront-cost checks. Configure `sources.github_bounty.queries`, `max_pages`, `per_page`, and the `sources.opire_board`, `sources.issuehunt`, and `sources.superteam_earn` `enabled` and `limit` settings to adjust discovery. Remote hiring feeds remain separately configurable.
 
 ## Token bounties
 
 Token bounties, including USDT and USDC, use a small, fixed allowlist: BTC, ETH, BNB, XRP, SOL, TRX, DOGE, ADA, LINK and LTC, plus USDT, USDC, DAI, PYUSD, USDS and FDUSD. Every token payout requires a fresh USD quote and verified liquidity before it can qualify. This is a popular-asset selection, not a continuously changing market-cap ranking. Unknown tickers and contract-specific variants stay in `review_needed`.
 
-The published token quantity must convert to at least $5 using a CoinGecko quote at most 15 minutes old. The liquidity screen uses 24-hour volume of at least $100,000 and 1,000 times the bounty value; volume is a proxy, not a guaranteed execution price. API failures, stale quotes, testnet tokens, required gas/deposits/staking or unclear terms stay in review. USDC and USDT amounts, including dollar-prefixed listings, use the same market verification as other allowlisted assets. Hourly token amounts remain for review. Alerts show the original quantity, estimated USD value and quote time.
+The published token quantity must convert to at least $1 using a CoinGecko quote at most 15 minutes old. The liquidity screen uses 24-hour volume of at least $100,000 and 1,000 times the bounty value; volume is a proxy, not a guaranteed execution price. API failures, stale quotes, testnet tokens, required gas/deposits/staking or unclear terms stay in review. USDC and USDT amounts, including dollar-prefixed listings, use the same market verification as other allowlisted assets. Hourly token amounts remain for review. Alerts show the original quantity, estimated USD value and quote time.
 
 ## Scheduled scans and notification history
 

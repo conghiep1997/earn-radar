@@ -325,7 +325,7 @@ def test_notifier_tracks_notified_ids_on_partial_failure(monkeypatch) -> None:
     {"requires_application": True},
     {"requires_interview": True},
     {"reward_confirmed": False},
-    {"reward_amount": 4.99, "reward_usd": 4.99},
+    {"reward_amount": 0.99, "reward_usd": 0.99},
     {"currency": "POINTS"},
     {"source_state": "closed"},
     {"verified_at": "2000-01-01T00:00:00Z"},

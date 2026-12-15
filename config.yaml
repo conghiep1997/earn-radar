@@ -3,17 +3,44 @@ database:
 
 filters:
   target_stacks:
+    - full stack
+    - full-stack
+    - fullstack
+    - frontend
+    - front-end
+    - backend
+    - back-end
+    - web development
     - python
+    - javascript
     - nodejs
+    - node.js
+    - react
+    - next.js
+    - nextjs
+    - vue
+    - nuxt
+    - angular
+    - svelte
+    - html
+    - css
+    - express
+    - nestjs
+    - django
+    - flask
     - php
+    - laravel
     - sql
+    - postgresql
+    - mysql
+    - mongodb
     - docker
     - automation
     - n8n
     - fastapi
     - typescript
   min_hourly_usd: 5.0
-  min_bounty_usd: 5.0
+  min_bounty_usd: 1.0
 
 sources:
   gitpay:

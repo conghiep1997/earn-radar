@@ -162,7 +162,7 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     result.token_contract = _field(body, r'token contract|contract address|contract')
     explicit_stack = _field(body, r'tech stack|technologies|languages?|stack')
     if explicit_stack:
-        explicit_stack = re.split(r'[.;\n]', explicit_stack, maxsplit=1)[0]
+        explicit_stack = re.split(r';|\.(?=\s|$)', explicit_stack, maxsplit=1)[0]
         result.language = ', '.join(dict.fromkeys(
             value.strip().casefold() for value in explicit_stack.split(',') if value.strip()
         ))
@@ -378,7 +378,7 @@ def qualify(
     if explicit_stack:
         # An explicit task stack takes priority over incidental mentions of the
         # source implementation (e.g. porting Python code to Rust).
-        haystack = re.split(r'[.;\n]', explicit_stack, maxsplit=1)[0].lower()
+        haystack = re.split(r';|\.(?=\s|$)', explicit_stack, maxsplit=1)[0].lower()
     positive_stack = False
     for stack in filters.target_stacks:
         stack = stack.strip().lower()

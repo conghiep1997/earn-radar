@@ -31,7 +31,7 @@ def test_issuehunt_funding_pool_is_not_misreported_as_individual_payout():
     pages = {
         1: ''.join([
             _card('acme', 'python-tool', 1, 'Python feature', 20),
-            _card('acme', 'python-tool', 2, 'Small task', 2),
+            _card('acme', 'python-tool', 2, 'Small task', 0.99),
             _card('acme', 'python-tool', 3, 'Closed task', 10),
             _card('acme', 'python-tool', 4, 'Not funded', 50, status='Open'),
         ]),

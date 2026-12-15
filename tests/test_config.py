@@ -11,7 +11,7 @@ from earn_radar.config import load_config
 def test_load_config_defaults_when_missing(tmp_path: Path) -> None:
     cfg = load_config(tmp_path / "nonexistent.yaml")
     assert cfg.filters.min_hourly_usd == 5.0
-    assert cfg.filters.min_bounty_usd == 5.0
+    assert cfg.filters.min_bounty_usd == 1.0
     assert cfg.sources.opire_board.enabled is False
     assert cfg.sources.issuehunt.enabled is False
     assert cfg.sources.superteam_earn.enabled is False

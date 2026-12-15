@@ -27,11 +27,11 @@ class IssueHuntHunter(BaseHunter):
     def __init__(
         self,
         limit: int = 20,
-        min_bounty_usd: float = 5.0,
+        min_bounty_usd: float = 1.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.limit = max(1, min(limit, 100))
-        self.min_bounty_usd = max(5.0, min_bounty_usd)
+        self.min_bounty_usd = max(1.0, min_bounty_usd)
         self._external_client = client
         self.errors: list[str] = []
 

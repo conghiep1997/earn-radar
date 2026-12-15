@@ -326,7 +326,7 @@ def test_scan_promotes_issue_found_by_opire_and_notifies_once(tmp_path: Path, mo
 
     old = Opportunity(source="github_bounty", external_id="42", kind="bounty",
         title="Python fix", url="https://github.com/acme/repo/issues/9",
-        repo_or_company="acme/repo", language="python", reward_usd=4,
+        repo_or_company="acme/repo", language="python", reward_usd=0.99,
         created_at="2026-12-14T00:00:00Z")
     actionable(old)
     fresh = old.model_copy(deep=True)

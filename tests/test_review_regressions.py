@@ -1,7 +1,7 @@
 import json
 from datetime import datetime, timezone
 import pytest
-from earn_radar.config import FiltersConfig
+from earn_radar.config import FiltersConfig, load_config
 from earn_radar.hunters.base import Opportunity
 from earn_radar.qualification import extract_evidence, qualify
 from earn_radar.db import Database
@@ -17,6 +17,22 @@ def test_unsafe_terms_not_actionable(body):
 @pytest.mark.parametrize("body", ["Reward: $10 per hour", "Rate: $10/hr", "Bounty: $10k"])
 def test_valid_payment(body):
     assert make(body).category == "action_now"
+
+
+@pytest.mark.parametrize(('stack', 'reward', 'expected'), [
+    ('full-stack', '1', 'action_now'), ('Next.js', '1', 'action_now'), ('Node.js', '1', 'action_now'),
+    ('React', '0.99', 'review_needed'), ('Fortran', '1', 'review_needed'),
+])
+def test_configured_full_stack_bounty_gate(stack, reward, expected):
+    now = datetime.now(timezone.utc).isoformat()
+    url = 'https://github.com/example/app/issues/1'
+    body = f'Tech stack: {stack}\nReward: ${reward}\nNo upfront costs.\nFix the export flow and add a regression test.'
+    opportunity = Opportunity(
+        source='github_bounty', external_id='1', kind='bounty', title='Fix export flow',
+        url=url, created_at=now, verified_at=now,
+        raw_json=json.dumps({'state': 'open', 'html_url': url, 'body': body}),
+    )
+    assert qualify(extract_evidence(opportunity), load_config('config.yaml').filters).category == expected
 
 
 def test_github_bounty_uses_stack_from_issue_body_with_explicit_no_fee_evidence():

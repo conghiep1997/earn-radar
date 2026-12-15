@@ -17,7 +17,7 @@ class DatabaseConfig(BaseModel):
 class FiltersConfig(BaseModel):
     target_stacks: list[str] = Field(default_factory=lambda: ["python", "nodejs", "sql", "docker"])
     min_hourly_usd: float = Field(default=5.0, ge=5.0)
-    min_bounty_usd: float = Field(default=5.0, ge=5.0)
+    min_bounty_usd: float = Field(default=1.0, ge=1.0)
 
 
 class GitHubBountySourceConfig(BaseModel):

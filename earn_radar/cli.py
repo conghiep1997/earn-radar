@@ -32,7 +32,7 @@ from earn_radar.notifier.dispatcher import Notifier
 from earn_radar.qualification import extract_evidence, qualify
 from earn_radar.token_market import verify_token_reward
 
-app = typer.Typer(help="earn-radar: Hunt >=5 USD/hr bounties & remote jobs.")
+app = typer.Typer(help="earn-radar: Find paid bounties and remote jobs.")
 console = Console()
 
 KindChoice = Literal["bounty", "job"]
