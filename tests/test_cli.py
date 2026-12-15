@@ -50,7 +50,9 @@ def test_devpool_scan_reports_priced_leads_without_persisting_or_alerting(tmp_pa
     def handler(request):
         if request.url.host == 'raw.githubusercontent.com':
             return httpx.Response(200, json=[{
-                'url': url, 'state': 'open', 'assignees': [], 'labels': ['Price: 100 USD'],
+                'url': url, 'title': 'Fix the Python parser',
+                'body': 'Fix the Python parser for quoted fields and add regression tests.',
+                'state': 'open', 'assignees': [], 'labels': ['Price: 100 USD'],
                 'updated_at': '2026-12-01T00:00:00Z',
             }])
         assert request.url.path == '/repos/acme/python/issues/1'

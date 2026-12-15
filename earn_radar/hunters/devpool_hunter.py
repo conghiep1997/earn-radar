@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import httpx
@@ -67,12 +68,26 @@ class DevPoolHunter:
         if not isinstance(feed, list):
             raise ValueError('expected the DevPool listing array')
         candidates = []
+        checked_at = datetime.now(timezone.utc).isoformat()
         for row in feed:
             if not isinstance(row, dict) or row.get('state') != 'open' or row.get('assignees') != []:
                 continue
             url, labels, updated_at = row.get('url'), row.get('labels'), row.get('updated_at')
             if (isinstance(url, str) and _ISSUE_URL.fullmatch(url)
                     and isinstance(updated_at, str) and isinstance(labels, list) and self._price_label(labels)):
+                title = row.get('title')
+                body = row.get('body')
+                if not isinstance(title, str) or not title.strip() or not isinstance(body, str):
+                    continue
+                listing = Opportunity(
+                    source=self.source_name, external_id=url.lower(), kind='bounty', title=title,
+                    url=url, created_at=str(row.get('created_at') or ''), source_state='open',
+                    verified_at=checked_at,
+                    raw_json=json.dumps({'state': 'open', 'body': body, 'labels': labels}),
+                )
+                qualification = qualify(listing, self.filters)
+                if _OUT_OF_SCOPE.intersection(qualification.classification_reasons):
+                    continue
                 candidates.append((updated_at, url.rstrip('/')))
         urls: dict[str, str] = {}
         for _, url in sorted(candidates, reverse=True):

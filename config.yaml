@@ -58,17 +58,15 @@ sources:
     per_page: 50
     max_pages: 2
     queries:
-      - 'bounty in:title language:Python -linked:pr'
-      - 'bounty in:title language:TypeScript -linked:pr'
-      - 'bounty in:title language:JavaScript -linked:pr'
-      - 'bounty python in:title,body'
-      - 'bounty typescript in:title,body'
-      - 'bounty n8n in:title,body'
-      - 'bounty USD in:title,body language:TypeScript -linked:pr'
-      - 'bounty USDC in:title,body language:TypeScript -linked:pr'
-      - 'bounty USDT in:title,body language:Python -linked:pr'
-      - '"algora.io" in:body'
-      - '"opire.dev" in:body'
+      - 'bounty in:title language:Python no:assignee -linked:pr'
+      - 'bounty in:title language:TypeScript no:assignee -linked:pr'
+      - 'bounty in:title language:JavaScript no:assignee -linked:pr'
+      - 'bounty python in:title,body no:assignee -linked:pr'
+      - 'bounty typescript in:title,body no:assignee -linked:pr'
+      - 'bounty n8n in:title,body no:assignee -linked:pr'
+      - 'bounty USD in:title,body language:TypeScript no:assignee -linked:pr'
+      - 'bounty USDC in:title,body language:TypeScript no:assignee -linked:pr'
+      - 'bounty USDT in:title,body language:Python no:assignee -linked:pr'
   opire_board:
     enabled: true
     limit: 20

@@ -8,6 +8,8 @@ from earn_radar.scan_report import write_scan_report
 def listing(number, *, day=1, **overrides):
     return {
         'url': f'https://github.com/example/tools/issues/{number}',
+        'title': 'Fix the Python parser',
+        'body': 'Fix the Python parser for quoted fields and add regression tests.',
         'state': 'open', 'assignees': [], 'labels': ['Price: 100 USD'],
         'updated_at': f'2026-12-{day:02}T00:00:00Z', **overrides,
     }
@@ -86,3 +88,32 @@ def test_devpool_keeps_partial_results_and_stops_on_github_rate_limit():
         assert len(hunter.fetch()) == 1
         assert len(calls) == 2
         assert any('HTTP 429' in error for error in hunter.errors)
+
+
+def test_devpool_filters_stack_and_scope_before_applying_fetch_limit():
+    feed = [
+        listing(1, day=5, title='Bitcoin network plan',
+                body='Plan an early launch with community guides and network monitoring.'),
+        listing(2, day=3, title='Fix Python parser',
+                body='Fix Python parser escaping and add regression tests for quoted fields.'),
+        listing(3, day=4, title='Improve Rust runtime',
+                body='Improve the Rust runtime and add a regression test for async tasks.'),
+    ]
+    calls = []
+
+    def handler(request):
+        if request.url.host == 'raw.githubusercontent.com':
+            return httpx.Response(200, json=feed)
+        calls.append(request.url.path)
+        number = int(request.url.path.rsplit('/', 1)[-1])
+        return httpx.Response(200, json=issue(
+            id=number, title=feed[number - 1]['title'], body=feed[number - 1]['body'],
+            labels=[{'name': 'Price: 25 USD'}],
+        ))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = DevPoolHunter(filters=FiltersConfig(), limit=1, client=client)
+        leads = hunter.fetch()
+
+    assert calls == ['/repos/example/tools/issues/2']
+    assert len(leads) == 1 and leads[0].url.endswith('/2')
