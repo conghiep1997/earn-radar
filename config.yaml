@@ -50,17 +50,16 @@ sources:
     max_pages: 1
   github_bounty:
     enabled: true
-    labels:
-      - bounty
-      - reward
+    # Broad reward labels mostly return unpaid reports and mirror feeds.
+    labels: []
     per_page: 50
     max_pages: 2
     queries:
       - 'bounty python in:title,body'
       - 'bounty typescript in:title,body'
       - 'bounty n8n in:title,body'
-      - 'bounty USD in:title,body'
-      - 'bounty USDT in:title,body'
+      - 'bounty USD (react OR node OR backend OR frontend) in:title,body'
+      - 'bounty USDT (python OR typescript OR n8n) in:title,body'
       - '"algora.io" in:body'
       - '"opire.dev" in:body'
   opire_board:

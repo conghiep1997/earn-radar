@@ -28,7 +28,15 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
     Multiple conflicting amounts remain unconfirmed.
     """
     lines = text.splitlines()
+    # Only exact payout headings establish payment context. Keep the entire
+    # section together so ranges, competing amounts and qualifications survive.
+    for name, section in _heading_sections(text):
+        if re.fullmatch(r'reward|bounty|fixed[ -]price|payment|payout|pay|rate|hourly rate', name, re.I):
+            lines.append(f'{name}: {section}')
     labelled = [line for line in lines if re.match(r'\s*(?:[-*]\s*)?(?:\*\*)?(?:reward|bounty|fixed[ -]price|payment|payout|pay|rate|hourly rate)(?:\*\*)?\s*(?::|(?=\$|USD|\d))', line, re.I) and _MONEY.search(line)]
+    title_reward = re.match(r"\s*\[\s*bounty\s*:\s*((?:\$|USD\b)[^]\n]+)\]", lines[0], re.I) if lines else None
+    if title_reward and not labelled:
+        labelled = [f'Bounty: {title_reward.group(1)}']
     candidates = labelled or [line for line in lines[:1] if re.match(r"\s*\[\s*(?:\$|USD\b)", line, re.I)]
     if any(re.search(r'(?<!\d)\.\d|\d[eE][+-]?\d', line) for line in candidates):
         return None, '', 'unknown', False
@@ -86,9 +94,38 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
     return amount, currency, payout, not uncertain and len(set(parsed)) == 1 and currency not in {'POINTS', 'POINT', 'SATS', 'SAT'} and payout in {'fixed', 'hourly', 'token'}
 
 
+def _heading_sections(text: str) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    heading = ''
+    content: list[str] = []
+    fenced = False
+    for line in text.splitlines():
+        if re.match(r'^\s*(?:```|~~~)', line):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        match = re.match(r'^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$', line)
+        if match:
+            if heading:
+                sections.append((heading, ' '.join(content).strip()))
+            heading = match.group(1).strip().strip('*').strip().rstrip(':').strip()
+            content = []
+        elif heading and line.strip():
+            content.append(line.strip())
+    if heading:
+        sections.append((heading, ' '.join(content).strip()))
+    return sections
+
+
 def _field(text: str, names: str) -> str:
     match = re.search(rf"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?(?:{names})(?:\*\*)?[ \t]*:[ \t]*(.+)$", text, re.I | re.M)
-    return match.group(1).strip().strip('*').strip() if match else ''
+    if match:
+        return match.group(1).strip().strip('*').strip()
+    for name, section in _heading_sections(text):
+        if re.fullmatch(names, name, re.I):
+            return section
+    return ''
 
 
 def extract_evidence(opp: Opportunity) -> Opportunity:

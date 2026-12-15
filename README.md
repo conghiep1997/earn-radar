@@ -14,6 +14,7 @@ earn-radar list --kind bounty --limit 10
 ## Key Commands
 
 - `earn-radar scan` — Fetch sources, classify opportunities, store them idempotently, and alert only for confirmed actionable work.
+- Every scan preserves candidate evidence in `<database>.scan.json` (gitignored), reports new/changed versus unchanged discoveries, and shows paid research leads with their unresolved checks. Use `--report <path>` to choose the report location. Research leads are not confirmed assignments and never bypass alert qualification. Source checks still run so changed rewards and newly available work can be detected.
 - `earn-radar list` — Show actionable work by default. Use `--category review_needed`, `--category closed_or_expired`, `--category all`, or `--show-hidden` to inspect other groups.
 - `earn-radar funded` — Check open IssueHunt tasks for manual review. Shows the published funding pool and GitHub link. Skips archived, disabled or private repositories and tasks with a known upfront cost.
 - Qualification requires confirmed bounty payout of at least $1 or hourly pay of at least $5/hour, a matching configured target stack, explicit deliverable, acceptance and submission terms, verified open status, and clear evidence of no upfront cost.
