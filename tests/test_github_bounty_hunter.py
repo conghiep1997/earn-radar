@@ -55,15 +55,45 @@ def test_github_bounty_hunter_fetch_mocked() -> None:
     assert opp.competition_count == 3
 
 
-def test_github_bounty_hunter_handles_http_error() -> None:
+def test_github_bounty_hunter_handles_http_error_without_leaking_token(caplog) -> None:
+    token = "ghs_sensitive_test_token_123"
+
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403, json={"message": "rate limit"})
+        return httpx.Response(
+            403,
+            json={"message": f"API rate limit exceeded for search {'x' * 180}{token}"},
+            headers={
+                "X-RateLimit-Resource": "search",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1800000000",
+                "Retry-After": token,
+            },
+        )
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    hunter = GitHubBountyHunter(labels=["bounty"], client=client)
+    hunter = GitHubBountyHunter(labels=["bounty"], token=token, client=client)
     items = hunter.fetch()
     assert items == []
     assert len(hunter.errors) == 1
+    assert "API rate limit exceeded for search" in hunter.errors[0]
+    assert "x-ratelimit-resource=search" in hunter.errors[0]
+    assert "x-ratelimit-remaining=0" in hunter.errors[0]
+    assert "[redacted]" in hunter.errors[0]
+    assert token not in hunter.errors[0]
+    assert token[:12] not in hunter.errors[0]
+    assert token not in caplog.text
+    assert token[:12] not in caplog.text
+
+
+def test_github_bounty_hunter_handles_deep_error_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, content=("[" * 1500 + "]" * 1500).encode())
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    hunter = GitHubBountyHunter(labels=["bounty"], client=client)
+    assert hunter.fetch() == []
+    assert len(hunter.errors) == 1
+    assert "HTTP 403" in hunter.errors[0]
 
 
 def test_source_url_re_unwraps_mirror_variants() -> None:

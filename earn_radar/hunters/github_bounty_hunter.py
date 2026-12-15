@@ -74,6 +74,43 @@ class GitHubBountyHunter(BaseHunter):
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _safe_error_text(self, value: str, *, limit: int) -> str:
+        printable = "".join(character if character.isprintable() else " " for character in value)
+        token = self.token.strip()
+        if token:
+            printable = printable.replace(token, "[redacted]")
+        return " ".join(printable.split())[:limit]
+
+    def _http_error_detail(self, response: httpx.Response) -> str:
+        """Keep GitHub's reason and rate-limit evidence in the scan report."""
+        details = [f"HTTP {response.status_code}"]
+        payload = None
+        if len(response.content) <= 8192:
+            try:
+                payload = json.loads(response.content)
+            except (ValueError, RecursionError):
+                payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+            message = self._safe_error_text(payload["message"], limit=240)
+            if message:
+                details.append(message)
+
+        headers = (
+            "x-ratelimit-resource",
+            "x-ratelimit-remaining",
+            "x-ratelimit-reset",
+            "retry-after",
+            "x-accepted-github-permissions",
+        )
+        metadata = [
+            f"{name}={self._safe_error_text(value, limit=120)}"
+            for name in headers
+            if (value := response.headers.get(name))
+        ]
+        if metadata:
+            details.append(f"({', '.join(metadata)})")
+        return ": ".join(details[:1]) + (f": {' '.join(details[1:])}" if len(details) > 1 else "")
+
     def _search_queries(self) -> list[str]:
         """Always scope additional search fragments to open issues."""
         # Spend the search budget on targeted discoveries before broad labels.
@@ -100,7 +137,7 @@ class GitHubBountyHunter(BaseHunter):
             )
             if resp.status_code != 200:
                 self._rate_limited = resp.status_code in {403, 429}
-                raise ValueError(f"HTTP {resp.status_code}")
+                raise ValueError(self._http_error_detail(resp))
             data = resp.json()
             if not isinstance(data, dict) or not isinstance(data.get("items"), list):
                 raise ValueError("malformed search response")
