@@ -83,17 +83,20 @@ def test_issuehunt_stops_verifying_after_github_rate_limit():
     assert any('rate limit' in message.lower() for message in hunter.errors)
 
 
-def test_issuehunt_follows_moved_issue_and_reports_missing_issue():
+def test_issuehunt_follows_moved_issue_and_only_reports_transient_error():
     def handler(request):
         if request.url.host == 'oss.issuehunt.io':
             return httpx.Response(200, text=(
                 _card('old', 'project', 1, 'Moved task', 20)
                 + _card('old', 'project', 2, 'Unavailable task', 20)
+                + _card('old', 'project', 3, 'Temporarily unavailable task', 20)
             ) if request.url.params['page'] == '1' else '')
         if request.url.path == '/repos/old/project/issues/1':
             return httpx.Response(301, headers={'Location': 'https://api.github.com/repositories/10/issues/1'})
         if request.url.path == '/repositories/10/issues/1':
             return httpx.Response(200, json=_issue(101, 'new', 'project', 1, 'Moved task'))
+        if request.url.path == '/repos/old/project/issues/3':
+            return httpx.Response(503)
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
@@ -104,7 +107,7 @@ def test_issuehunt_follows_moved_issue_and_reports_missing_issue():
     assert issue.repo_or_company == 'new/project'
     assert issue.funding_pool_usd == 20
     assert not issue.reward_confirmed
-    assert len(hunter.errors) == 1 and 'HTTP 404' in hunter.errors[0]
+    assert len(hunter.errors) == 1 and 'HTTP 503' in hunter.errors[0]
 
 
 def test_issuehunt_changed_page_is_reported():

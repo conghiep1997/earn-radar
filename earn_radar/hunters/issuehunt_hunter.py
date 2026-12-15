@@ -112,6 +112,10 @@ class IssueHuntHunter(BaseHunter):
                     except GitHubPullRequestCandidate:
                         continue
                     except ValueError as exc:
+                        # Unavailable board candidates cannot qualify. Check again
+                        # on future scans without treating a 404 as a source outage.
+                        if isinstance(exc, GitHubVerificationError) and exc.status_code == 404:
+                            continue
                         self.errors.append(f"IssueHunt issue could not be verified ({verification_summary(exc)}): {url}")
                         if isinstance(exc, GitHubVerificationError) and exc.status_code in {403, 429}:
                             self.errors.append("GitHub rate limit reached while verifying IssueHunt issues")
