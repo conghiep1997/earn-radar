@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Sequence
 from decimal import Decimal
 
 import httpx
@@ -26,6 +27,57 @@ def _message_field(value: str, limit: int = 200) -> str:
             shortened = shortened.rsplit(" ", 1)[0]
         return shortened + "…"
     return compact
+
+
+def _actions_run_url() -> str | None:
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        return None
+    server = os.getenv("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    repository = os.getenv("GITHUB_REPOSITORY", "")
+    run_id = os.getenv("GITHUB_RUN_ID", "")
+    if (
+        re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::[0-9]+)?", server)
+        and re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repository)
+        and re.fullmatch(r"[0-9]+", run_id)
+    ):
+        url = f"{server}/{repository}/actions/runs/{run_id}"
+        if len(url) <= 512:
+            return url
+    return None
+
+
+def _format_scan_status(
+    fetched_count: int, eligible_count: int, new_count: int, scan_errors: Sequence[str]
+) -> str:
+    status = "⚠️ Scan có lỗi" if scan_errors else "✅ Scan hoàn tất"
+    lines = [
+        "📡 earn-radar · Báo cáo scan",
+        status,
+        "",
+        f"Cơ hội đã quét: {fetched_count}",
+        f"Đủ điều kiện: {eligible_count}",
+        f"Task mới đủ điều kiện: {new_count}",
+    ]
+    if not scan_errors:
+        return "\n".join(lines)
+
+    lines.extend(("", f"⚠️ Chi tiết · {len(scan_errors)} lỗi"))
+    secrets = [
+        value for name in ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "DISCORD_WEBHOOK_URL")
+        if (value := os.getenv(name, "").strip())
+    ]
+    detail_limit = 8
+    for error in scan_errors[:detail_limit]:
+        for secret in secrets:
+            error = error.replace(secret, "***")
+        lines.append(f"• {_message_field(error)}")
+    run_url = _actions_run_url()
+    if len(scan_errors) > detail_limit:
+        remaining = f"… Còn {len(scan_errors) - detail_limit} lỗi."
+        lines.append(remaining if run_url else f"{remaining} Xem đầu ra lệnh scan.")
+    if run_url:
+        lines.extend(("", f"🔗 Log GitHub Actions: {run_url}"))
+    return "\n".join(lines)
 
 
 def _format_number(value: float) -> str:
@@ -211,18 +263,20 @@ class Notifier:
             self.errors.append(f"Telegram error: {safe_err}")
         return False
 
-    def notify_scan_status(self, *, fetched_count: int, source_errors: int = 0) -> bool:
-        """Send a concise silent status without modifying opportunity delivery state."""
+    def notify_scan_status(
+        self,
+        *,
+        fetched_count: int,
+        eligible_count: int = 0,
+        new_count: int = 0,
+        scan_errors: Sequence[str] = (),
+    ) -> bool:
+        """Send a silent scan report with counts and available error details."""
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
         if not self.telegram_enabled or not token or not chat_id:
             return False
-        if source_errors:
-            text = f"earn-radar: Chưa có task mới đủ điều kiện. Scan gặp {source_errors} lỗi; xem log để biết thêm."
-        elif fetched_count == 0:
-            text = "earn-radar: Chưa tìm thấy task mới."
-        else:
-            text = f"earn-radar: Chưa có task mới đủ điều kiện ({fetched_count} cơ hội đã quét)."
+        text = _format_scan_status(fetched_count, eligible_count, new_count, scan_errors)
         client = self._external_client or httpx.Client(timeout=10.0, follow_redirects=False)
         try:
             return self._send_telegram(client, token, chat_id, text, silent=True)

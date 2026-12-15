@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 from earn_radar.cli import app
 from earn_radar.db import Database
 from earn_radar.hunters.base import Opportunity
+from earn_radar.hunters.github_bounty_hunter import GitHubVerificationError
 
 runner = CliRunner()
 
@@ -438,7 +439,9 @@ def test_list_formats_numeric_string_superteam_pool_safely(tmp_path: Path) -> No
     assert "Prize pool" in result.output and "20 USDC;" in result.output and "payout TBD" in result.output
 
 
-@pytest.mark.parametrize("scenario", ["empty", "ineligible", "source_error", "disabled", "delivery_error"])
+@pytest.mark.parametrize(
+    "scenario", ["empty", "ineligible", "source_error", "partial_success", "verification_error", "disabled", "delivery_error"]
+)
 def test_scan_silent_status_matches_scan_result(tmp_path, monkeypatch, scenario) -> None:
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
@@ -457,19 +460,24 @@ def test_scan_silent_status_matches_scan_result(tmp_path, monkeypatch, scenario)
 
     monkeypatch.setattr("earn_radar.notifier.dispatcher.httpx.Client", lambda **kwargs: original_client(transport=httpx.MockTransport(handler)))
     opportunity = Opportunity(source="github_bounty", external_id="silent", kind="bounty", title="Python task", url="https://github.com/org/repo/issues/9", created_at="2026-12-14", reward_usd=20)
-    if scenario == "delivery_error":
+    if scenario in {"delivery_error", "partial_success", "verification_error"}:
         actionable(opportunity)
 
     def fetch(hunter):
-        if scenario == "source_error":
+        if scenario in {"source_error", "partial_success"}:
             hunter.errors.append("GitHub returned HTTP 503")
-        return [opportunity] if scenario in {"ineligible", "delivery_error"} else []
+        return [opportunity] if scenario in {"ineligible", "delivery_error", "partial_success", "verification_error"} else []
+
+    def refresh(opp):
+        if scenario == "verification_error":
+            raise GitHubVerificationError("Unable to verify current GitHub issue terms/state", status_code=503)
+        return mock_refresh(opp)
 
     monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", fetch)
-    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", mock_refresh)
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", refresh)
     result = runner.invoke(app, ["scan", "--config", str(cfg), "--db", str(tmp_path / "test.db")])
     assert result.exit_code == 0, result.output
-    assert "Alerts: 0" in result.output
+    assert f"Alerts: {int(scenario == 'partial_success')}" in result.output
     if scenario == "disabled":
         assert not payloads
         assert "Telegram scan status sent" not in result.output
@@ -478,12 +486,21 @@ def test_scan_silent_status_matches_scan_result(tmp_path, monkeypatch, scenario)
         assert not payloads[0].get("disable_notification", False)
         assert "Telegram scan status sent" not in result.output
     else:
-        assert len(payloads) == 1
-        assert payloads[0]["disable_notification"] is True
+        assert len(payloads) == (2 if scenario == "partial_success" else 1)
+        assert payloads[-1]["disable_notification"] is True
         assert "Telegram scan status sent (silent)." in result.output
-        if scenario == "source_error":
-            assert "Scan gặp 1 lỗi" in payloads[0]["text"]
+        message = payloads[-1]["text"]
+        if scenario in {"source_error", "partial_success"}:
+            assert "1 lỗi" in message
+            assert "GitHub returned HTTP 503" in message
+            assert f"Task mới đủ điều kiện: {int(scenario == 'partial_success')}" in message
+        elif scenario == "verification_error":
+            assert "1 lỗi" in message
+            assert opportunity.url in message
+            assert "HTTP 503" in message
+            assert "HTTP 503" in result.output
         elif scenario == "empty":
-            assert payloads[0]["text"] == "earn-radar: Chưa tìm thấy task mới."
+            assert "Cơ hội đã quét: 0" in message
         else:
-            assert "chưa có task mới" in payloads[0]["text"].lower()
+            assert "Cơ hội đã quét: 1" in message
+            assert "Đủ điều kiện: 0" in message

@@ -18,7 +18,11 @@ from earn_radar.db import Database
 from earn_radar.executor.bounty_prep import prep_bounty
 from earn_radar.executor.proposal_drafter import draft_proposal
 from earn_radar.hunters.base import Opportunity
-from earn_radar.hunters.github_bounty_hunter import GitHubBountyHunter, refresh_github_opportunity
+from earn_radar.hunters.github_bounty_hunter import (
+    GitHubBountyHunter,
+    GitHubVerificationError,
+    refresh_github_opportunity,
+)
 from earn_radar.hunters.remote_job_hunter import RemoteJobHunter
 from earn_radar.hunters.opire_board_hunter import OpireBoardHunter
 from earn_radar.hunters.issuehunt_hunter import IssueHuntHunter
@@ -123,7 +127,6 @@ def scan(
     )
     fetched_keys = {(opp.source, opp.external_id) for opp in fetched}
     unnotified: list[Opportunity] = []
-    verification_errors = 0
     for opp in db.get_unnotified_opportunities():
         if (opp.source, opp.external_id) not in fetched_keys:
             continue
@@ -132,7 +135,10 @@ def scan(
                 opp = refresh_github_opportunity(opp)
             opp = qualify(verify_token_reward(opp), cfg.filters)
         except ValueError as exc:
-            verification_errors += 1
+            detail = str(exc)
+            if isinstance(exc, GitHubVerificationError) and exc.status_code is not None:
+                detail = f"HTTP {exc.status_code} · {detail}"
+            errors.append(f"Xác minh task · {detail} · {opp.url}")
             opp.category = "review_needed"
             opp.source_state = "unknown"
             opp.verified_at = None
@@ -151,8 +157,20 @@ def scan(
     }
     kept_count = sum(key in eligible_keys for key in fetched_keys)
     filtered_count = len(fetched) - kept_count
-    if not unnotified and (cfg.sources.github_bounty.enabled or cfg.sources.remote_job.enabled or cfg.sources.opire_board.enabled or cfg.sources.issuehunt.enabled or cfg.sources.superteam_earn.enabled):
-        if notifier.notify_scan_status(fetched_count=len(fetched), source_errors=len(errors) + verification_errors):
+    sources_enabled = any((
+        cfg.sources.github_bounty.enabled,
+        cfg.sources.remote_job.enabled,
+        cfg.sources.opire_board.enabled,
+        cfg.sources.issuehunt.enabled,
+        cfg.sources.superteam_earn.enabled,
+    ))
+    if sources_enabled and (not unnotified or errors):
+        if notifier.notify_scan_status(
+            fetched_count=len(fetched),
+            eligible_count=kept_count,
+            new_count=len(unnotified),
+            scan_errors=errors,
+        ):
             console.print("Telegram scan status sent (silent).")
     errors.extend(notifier.errors)
 

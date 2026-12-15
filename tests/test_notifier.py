@@ -29,31 +29,48 @@ def test_silent_scan_status_retries_without_marking_opportunities(monkeypatch) -
     assert notifier.notify_scan_status(fetched_count=0)
     assert len(payloads) == 2
     assert all(p["disable_notification"] is True for p in payloads)
-    assert payloads[-1]["text"] == "earn-radar: Chưa tìm thấy task mới."
-    assert len(payloads[-1]["text"]) < 80
+    assert "Cơ hội đã quét: 0" in payloads[-1]["text"]
+    assert "Task mới đủ điều kiện: 0" in payloads[-1]["text"]
     assert notifier.notified_ids == [42]
 
 
 @pytest.mark.parametrize(
-    "fetched_count,source_errors,expected",
+    "actions",
     [
-        (4, 0, "earn-radar: Chưa có task mới đủ điều kiện (4 cơ hội đã quét)."),
-        (0, 2, "earn-radar: Chưa có task mới đủ điều kiện. Scan gặp 2 lỗi; xem log để biết thêm."),
+        False,
+        True,
     ],
 )
-def test_scan_status_is_concise(fetched_count, source_errors, expected, monkeypatch) -> None:
+def test_scan_status_lists_errors_and_links_to_actions_when_available(actions, monkeypatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-tok")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setenv("GITHUB_ACTIONS", str(actions).lower())
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/earn-radar")
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
     payloads = []
     client = httpx.Client(transport=httpx.MockTransport(
         lambda request: payloads.append(json.loads(request.content)) or httpx.Response(200)
     ))
     assert Notifier(telegram_enabled=True, client=client).notify_scan_status(
-        fetched_count=fetched_count, source_errors=source_errors
+        fetched_count=4,
+        eligible_count=2,
+        new_count=1,
+        scan_errors=["GitHub trả HTTP 503\ngithub-secret"] + ["RemoteOK timeout"] * 8,
     )
     assert payloads[0]["disable_notification"] is True
-    assert payloads[0]["text"] == expected
-    assert len(payloads[0]["text"]) < 100
+    message = payloads[0]["text"]
+    assert "Cơ hội đã quét: 4" in message
+    assert "Đủ điều kiện: 2" in message
+    assert "Task mới đủ điều kiện: 1" in message
+    assert "9 lỗi" in message
+    assert "• GitHub trả HTTP 503 ***" in message
+    assert "github-secret" not in message
+    assert message.count("• RemoteOK timeout") == 7
+    assert "Còn 1 lỗi" in message
+    assert ("https://github.com/owner/earn-radar/actions/runs/123" in message) == actions
+    assert ("đầu ra lệnh scan" in message) != actions
 
 
 @pytest.mark.parametrize("telegram_enabled,token,chat_id", [(False,"token","chat"), (True,"","chat"), (True,"token","")])
