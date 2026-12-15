@@ -45,6 +45,7 @@ class GitHubBountyHunter(BaseHunter):
 
     source_name = "github_bounty"
     SEARCH_URL = "https://api.github.com/search/issues"
+    SEARCH_REQUEST_INTERVAL_SECONDS = 2.1
     RATE_LIMIT_WAIT_BUDGET_SECONDS = 180.0
 
     def __init__(
@@ -69,6 +70,7 @@ class GitHubBountyHunter(BaseHunter):
         self.errors: list[str] = []
         self._rate_limited = False
         self._rate_limit_wait_used = 0.0
+        self._last_search_request_at: float | None = None
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -176,10 +178,20 @@ class GitHubBountyHunter(BaseHunter):
         logger.warning(message)
         self.errors.append(message)
 
+    def _pace_search_request(self) -> None:
+        now = time.monotonic()
+        if self._last_search_request_at is not None:
+            delay = self.SEARCH_REQUEST_INTERVAL_SECONDS - (now - self._last_search_request_at)
+            if delay > 0:
+                time.sleep(delay)
+                now = time.monotonic()
+        self._last_search_request_at = now
+
     def _fetch_page(self, client: httpx.Client, query: str, page: int) -> tuple[list[dict], bool]:
         context = f"GitHub search '{query}' page {page}"
         try:
             for attempt in range(3):
+                self._pace_search_request()
                 resp = client.get(
                     self.SEARCH_URL,
                     params={"q": query, "sort": "updated", "order": "desc",
@@ -259,6 +271,7 @@ class GitHubBountyHunter(BaseHunter):
         self.errors.clear()
         self._rate_limited = False
         self._rate_limit_wait_used = 0.0
+        self._last_search_request_at = None
         client = self._external_client or httpx.Client(timeout=15.0, follow_redirects=True)
         try:
             for item in self._search_items(client):

@@ -13,6 +13,11 @@ from earn_radar.hunters.github_bounty_hunter import (
 )
 
 
+@pytest.fixture
+def no_search_pacing(monkeypatch) -> None:
+    monkeypatch.setattr(GitHubBountyHunter, "SEARCH_REQUEST_INTERVAL_SECONDS", 0.0)
+
+
 def test_parse_reward_usd() -> None:
     assert parse_reward_usd("[$150] Fix memory leak") == 150.0
     assert parse_reward_usd("Reward: USD 250") == 250.0
@@ -212,7 +217,7 @@ def _issue(number: int, *, labels=None) -> dict:
                 body='Reward: $10', labels=labels or [], created_at='2026-12-14T00:00:00Z')
 
 
-def test_pagination_discovers_older_issues_and_deduplicates_searches() -> None:
+def test_pagination_discovers_older_issues_and_deduplicates_searches(no_search_pacing) -> None:
     calls = []
 
     def handler(request):
@@ -252,7 +257,7 @@ def test_text_search_finds_bounty_without_discovery_label() -> None:
     httpx.Response(200, json={'items': [None]}),
     httpx.Response(200, json={'items': [{'title': 42, 'html_url': 'https://github.com/a/b/issues/1'}]}),
 ])
-def test_failed_query_page_stops_but_other_queries_continue(response) -> None:
+def test_failed_query_page_stops_but_other_queries_continue(response, no_search_pacing) -> None:
     calls = []
 
     def handler(request):
@@ -276,7 +281,7 @@ def test_failed_query_page_stops_but_other_queries_continue(response) -> None:
     assert len(calls) == 3
 
 
-def test_request_budget_and_open_issue_guard() -> None:
+def test_request_budget_and_open_issue_guard(no_search_pacing) -> None:
     calls = []
 
     def handler(request):
@@ -324,7 +329,7 @@ def test_rate_limit_aborts_remaining_queries_and_resets_on_next_fetch(status, mo
         assert not hunter.errors
 
 
-def test_secondary_rate_limit_retries_after_retry_after(monkeypatch) -> None:
+def test_secondary_rate_limit_retries_after_retry_after(monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
 
@@ -349,7 +354,30 @@ def test_secondary_rate_limit_retries_after_retry_after(monkeypatch) -> None:
     assert not hunter.errors
 
 
-def test_secondary_rate_limit_uses_exponential_backoff_until_success(monkeypatch) -> None:
+def test_search_requests_are_spaced_to_stay_under_search_limit(monkeypatch) -> None:
+    clock = [0.0]
+    waits = []
+    request_times = []
+
+    def sleep(delay: float) -> None:
+        waits.append(delay)
+        clock[0] += delay
+
+    def handler(request):
+        request_times.append(clock[0])
+        return httpx.Response(200, json={"items": []})
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", sleep)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = GitHubBountyHunter(labels=[], queries=["python", "javascript"], client=client)
+        assert hunter.fetch() == []
+
+    assert request_times == [0.0, 2.1]
+    assert waits == [2.1]
+
+
+def test_secondary_rate_limit_uses_exponential_backoff_until_success(monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
 
@@ -370,7 +398,7 @@ def test_secondary_rate_limit_uses_exponential_backoff_until_success(monkeypatch
     assert not hunter.errors
 
 
-def test_repeated_secondary_rate_limit_uses_exponential_backoff_then_stops(monkeypatch) -> None:
+def test_repeated_secondary_rate_limit_uses_exponential_backoff_then_stops(monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
 
@@ -388,7 +416,7 @@ def test_repeated_secondary_rate_limit_uses_exponential_backoff_then_stops(monke
     assert len(hunter.errors) == 1
 
 
-def test_primary_rate_limit_waits_until_reset(monkeypatch) -> None:
+def test_primary_rate_limit_waits_until_reset(monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
 
@@ -417,7 +445,7 @@ def test_primary_rate_limit_waits_until_reset(monkeypatch) -> None:
         {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "999"},
     ],
 )
-def test_expired_rate_limit_hints_use_minimum_wait(headers, monkeypatch) -> None:
+def test_expired_rate_limit_hints_use_minimum_wait(headers, monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
 
@@ -436,7 +464,7 @@ def test_expired_rate_limit_hints_use_minimum_wait(headers, monkeypatch) -> None
     assert len(hunter.errors) == 1
 
 
-def test_retry_after_over_budget_defers_without_sleeping(monkeypatch) -> None:
+def test_retry_after_over_budget_defers_without_sleeping(monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
 
@@ -458,7 +486,7 @@ def test_retry_after_over_budget_defers_without_sleeping(monkeypatch) -> None:
     assert "per-scan wait budget" in hunter.errors[0]
 
 
-def test_rate_limit_wait_budget_is_shared_across_search_pages(monkeypatch) -> None:
+def test_rate_limit_wait_budget_is_shared_across_search_pages(monkeypatch, no_search_pacing) -> None:
     calls = []
     waits = []
     first_page_two_queries = {
@@ -538,7 +566,7 @@ def test_first_pages_have_priority_before_a_rate_limit(monkeypatch):
 @pytest.mark.parametrize('malformed', [
     {'comments': 'invalid'}, {'state': []}, {'labels': None}, {'labels': 0},
 ])
-def test_malformed_search_row_preserves_valid_rows_and_pagination(malformed):
+def test_malformed_search_row_preserves_valid_rows_and_pagination(malformed, no_search_pacing):
     def handler(request):
         if request.url.params['page'] == '1':
             bad_row = dict(_issue(1), **malformed)
