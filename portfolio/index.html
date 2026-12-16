@@ -49,27 +49,6 @@
       border: 1px solid rgba(56, 189, 248, 0.25);
       padding: 0.25rem 0.7rem; border-radius: 999px; font-size: 0.85rem;
     }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 1.25rem;
-    }
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 12px; padding: 1.25rem;
-      display: flex; flex-direction: column; gap: 0.75rem;
-    }
-    .card-img {
-      height: 150px; border-radius: 8px; background: #0f1522;
-      border: 1px dashed var(--border);
-      display: flex; align-items: center; justify-content: center;
-      color: var(--muted); font-size: 0.8rem; overflow: hidden;
-    }
-    .card-img img { width: 100%; height: 100%; object-fit: cover; }
-    .card h3 { font-size: 1.05rem; }
-    .card p { color: var(--muted); font-size: 0.9rem; flex: 1; }
-    .card a { color: var(--accent); text-decoration: none; font-size: 0.9rem; font-weight: 500; }
-    .card a:hover { text-decoration: underline; }
     footer {
       margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--border);
       color: var(--muted); font-size: 0.85rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 1rem;
@@ -99,32 +78,6 @@
         <span class="tag">Docker</span>
         <span class="tag">n8n</span>
         <span class="tag">CLI &amp; Scraping</span>
-      </div>
-    </section>
-
-    <section>
-      <h2>Featured Projects</h2>
-      <div class="grid">
-        <article class="card">
-          <div class="card-img"><!-- <img src="assets/earn-radar.png" alt="earn-radar" /> -->Screenshot: earn-radar</div>
-          <h3>earn-radar CLI</h3>
-          <p>Automated bounty &amp; remote job hunter with SQLite idempotency, evidence-based task qualification, Telegram/Discord alerts, and earnings analytics.</p>
-          <a href="https://github.com/conghiep1997/earn-radar" target="_blank" rel="noopener">View Repository →</a>
-        </article>
-
-        <article class="card">
-          <div class="card-img"><!-- <img src="assets/hipe-studio.png" alt="hipe-studio" /> -->Screenshot: hipe-studio</div>
-          <h3>hipe-studio</h3>
-          <p>Modern web studio &amp; interactive frontend experience built with clean responsive architecture and production-ready UI.</p>
-          <a href="https://github.com/conghiep1997/hipe-studio" target="_blank" rel="noopener">View Repository →</a>
-        </article>
-
-        <article class="card">
-          <div class="card-img"><!-- <img src="assets/autoledger.png" alt="AutoLedger" /> -->Screenshot: AutoLedger</div>
-          <h3>AutoLedger</h3>
-          <p>Automated ledger &amp; financial workflow application streamlining transaction tracking, categorization, and reporting.</p>
-          <a href="https://github.com/conghiep1997/AutoLedger" target="_blank" rel="noopener">View Repository →</a>
-        </article>
       </div>
     </section>
 

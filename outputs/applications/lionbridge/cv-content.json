@@ -1,0 +1,21 @@
+{
+  "name": "Cong Hiep Nguyen",
+  "headline": "Backend & Automation Engineer",
+  "email": "conghiep1810@gmail.com",
+  "skills": [
+    "Python",
+    "FastAPI",
+    "Node.js",
+    "SQL",
+    "Docker",
+    "n8n"
+  ],
+  "portfolio": [
+    {
+      "name": "GitHub profile",
+      "url": "https://github.com/conghiep1997"
+    }
+  ],
+  "summary": "Backend and automation profile focused on practical workflows using Python, FastAPI, Node.js, SQL, Docker, and n8n.",
+  "notes": "No employment history, education, location, phone number, or language proficiency level was supplied; none is asserted in this CV."
+}
