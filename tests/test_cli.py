@@ -12,6 +12,7 @@ from earn_radar.cli import app
 from earn_radar.db import Database
 from earn_radar.hunters.base import Opportunity
 from earn_radar.hunters.github_bounty_hunter import GitHubVerificationError
+from earn_radar.hunters.remote_job_hunter import RemoteJobHunter
 
 runner = CliRunner()
 
@@ -25,7 +26,7 @@ def actionable(opp: Opportunity) -> Opportunity:
     return opp
 
 
-def mock_refresh(opp: Opportunity) -> Opportunity:
+def mock_refresh(opp: Opportunity, **kwargs) -> Opportunity:
     opp.source_state = "open"
     opp.verified_at = datetime.now(timezone.utc).isoformat()
     return opp
@@ -84,6 +85,102 @@ def test_devpool_scan_reports_priced_leads_without_persisting_or_alerting(tmp_pa
     assert Database(db).list_opportunities(category='all') == []
     [row] = json.loads(report.read_text(encoding='utf-8'))['candidates']
     assert row['research_lead'] and row['url'] == url and row['reward_usd'] is None
+
+
+def test_scan_shows_hourly_job_leads_without_alerting_or_marking_them_actionable(tmp_path, monkeypatch) -> None:
+    job = Opportunity(
+        source='weworkremotely', external_id='senior-role', kind='job',
+        title='Senior Independent Python Software Developer',
+        url='https://weworkremotely.com/remote-jobs/senior-role',
+        repo_or_company='A.Team', hourly_usd=90,
+        created_at='2026-12-16T00:00:00Z',
+        raw_json=json.dumps({'description': 'Python backend work. Compensation: $90-$170/hr. Apply now. Interview required.'}),
+    )
+    config = tmp_path / 'jobs.yaml'
+    config.write_text(
+        'sources:\n  github_bounty: {enabled: false}\n  remote_job: {enabled: true}\n'
+        '  opire_board: {enabled: false}\n  issuehunt: {enabled: false}\n'
+        '  superteam_earn: {enabled: false}\n  gitpay: {enabled: false}\n'
+        '  devpool: {enabled: false}\nnotifier: {telegram_enabled: false, discord_enabled: false}\n',
+        encoding='utf-8',
+    )
+    db = tmp_path / 'jobs.db'
+    report = tmp_path / 'jobs.json'
+    monkeypatch.setattr('earn_radar.cli.RemoteJobHunter.fetch', lambda self: [job])
+    result = runner.invoke(app, ['scan', '--config', str(config), '--db', str(db), '--report', str(report)])
+
+    assert result.exit_code == 0, result.output
+    assert 'Hourly job leads for manual review: 1' in result.output
+    assert '$90.00/hr · Senior Independent Python Software Developer · hidden_application' in result.output
+    assert 'Recruitment/application/interview workflow' in result.output
+    assert 'Alerts: 0' in result.output
+    assert Database(db).list_opportunities(category='all') == []
+    [row] = json.loads(report.read_text(encoding='utf-8'))['candidates']
+    assert row['category'] == 'hidden_application'
+
+
+def test_scan_finds_jobicy_data_entry_contracts_for_manual_review(tmp_path, monkeypatch) -> None:
+    listing = {
+        'id': 101, 'jobTitle': 'Spreadsheet cleanup', 'url': 'https://jobicy.com/jobs/101-spreadsheet-cleanup',
+        'jobGeo': 'Vietnam', 'jobType': ['Contract'],
+        'jobDescription': '<p>Clean up rows in Excel. No application required. No interview. No upfront costs.</p>',
+        'salaryCurrency': 'USD', 'salaryPeriod': 'hourly', 'salaryMin': 8, 'salaryMax': 12, 'labels': None,
+    }
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.url.host == 'jobicy.com' and request.url.path == '/api/jobs'
+        assert not {'type', 'geo', 'tag'}.intersection(request.url.params)
+        return httpx.Response(200, json={'success': True, 'jobs': [
+            None,
+            {**listing, 'jobGeo': 'Singapore'},
+            {**listing, 'jobType': ['Full-Time']},
+            {**listing, 'url': 'https://example.com/fake'},
+            {**listing, 'jobTitle': 'Sales Director', 'jobDescription': 'We excel in client relations.'},
+            listing,
+            {**listing, 'id': 102, 'url': 'https://jobicy.com/jobs/102', 'jobTitle': 'Data entry with fee',
+             'jobDescription': 'A $15 training fee is required.'},
+            {**listing, 'id': 103, 'url': 'https://jobicy.com/jobs/103', 'jobTitle': 'Expired data entry',
+             'expiryDate': '2000-01-01T00:00:00Z'},
+            {**listing, 'id': 104, 'url': 'https://jobicy.com/jobs/104', 'jobTitle': 'Data entry with conflicting pay',
+             'jobDescription': 'Compensation: $3/hour'},
+        ]})
+
+    def notify(self, opportunities):
+        assert opportunities == []
+        return 0
+
+    config = tmp_path / 'jobs.yaml'
+    config.write_text(
+        'sources:\n  github_bounty: {enabled: false}\n  remote_job: {providers: [jobicy]}\n',
+        encoding='utf-8',
+    )
+    db = tmp_path / 'jobs.db'
+    report = tmp_path / 'jobs.json'
+    monkeypatch.setattr('earn_radar.cli.Notifier.notify', notify)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr('earn_radar.cli.RemoteJobHunter', lambda **kwargs: RemoteJobHunter(**kwargs, client=client))
+        result = runner.invoke(app, ['scan', '--config', str(config), '--db', str(db), '--report', str(report)])
+
+    assert result.exit_code == 0, result.output
+    assert len(requests) == 1
+    assert 'Discovered via jobicy: 4' in result.output
+    assert 'Hourly job leads for manual review: 1' in result.output
+    assert '$8.00/hr · Spreadsheet cleanup · hidden_application' in result.output
+    assert 'Jobicy' in result.output
+    assert listing['url'] in result.output
+    assert 'Data entry with fee' not in result.output
+    assert 'Expired data entry' not in result.output
+    assert 'Data entry with conflicting pay' not in result.output
+    assert 'Alerts: 0' in result.output
+    assert Database(db).list_opportunities(category='all') == []
+    rows = json.loads(report.read_text(encoding='utf-8'))['candidates']
+    assert len(rows) == 4
+    assert {row['category'] for row in rows} == {'hidden_application', 'closed_or_expired'}
+    row = next(row for row in rows if row['url'] == listing['url'])
+    assert row['hourly_usd'] == 8 and json.loads(row['raw_json'])['jobGeo'] == 'Singapore'
+    assert any('permission to use AI' in reason for reason in row['reasons'])
 
 
 def test_cli_scan_and_list(tmp_path: Path, monkeypatch) -> None:
@@ -383,7 +480,7 @@ def test_scan_promotes_issue_found_by_opire_and_notifies_once(tmp_path: Path, mo
 
     old = Opportunity(source="github_bounty", external_id="42", kind="bounty",
         title="Python fix", url="https://github.com/acme/repo/issues/9",
-        repo_or_company="acme/repo", language="python", reward_usd=0.99,
+        repo_or_company="acme/repo", language="python", reward_usd=0,
         created_at="2026-12-14T00:00:00Z")
     actionable(old)
     fresh = old.model_copy(deep=True)
@@ -437,7 +534,7 @@ def test_scan_reports_no_eligible_items_when_final_refresh_fails(tmp_path: Path,
     actionable(candidate)
     candidate.source_state = "open"
     monkeypatch.setattr("earn_radar.cli.GitHubBountyHunter.fetch", lambda self: [candidate])
-    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", lambda *args: (_ for _ in ()).throw(ValueError("gone")))
+    monkeypatch.setattr("earn_radar.cli.refresh_github_opportunity", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("gone")))
 
     result = runner.invoke(app, ["scan", "--config", str(cfg_file), "--db", str(db_file)])
     assert result.exit_code == 0, result.output
@@ -525,7 +622,7 @@ def test_scan_silent_status_matches_scan_result(tmp_path, monkeypatch, scenario)
             hunter.errors.append("GitHub returned HTTP 503")
         return [opportunity] if scenario in {"ineligible", "delivery_error", "partial_success", "verification_error"} else []
 
-    def refresh(opp):
+    def refresh(opp, **kwargs):
         if scenario == "verification_error":
             raise GitHubVerificationError("Unable to verify current GitHub issue terms/state", status_code=503)
         return mock_refresh(opp)

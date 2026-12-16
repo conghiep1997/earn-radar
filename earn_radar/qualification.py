@@ -18,6 +18,29 @@ _NO_UPFRONT_RE = re.compile(
     r'(?:upfront\s+)?(?:costs?|fees?|payments?|deposits?))\b',
     re.I,
 )
+_NO_INTERVIEW_RE = re.compile(
+    r'\b(?:no (?:(?:formal|live|spoken|phone|video|job) )?interviews?(?: required)?|'
+    r'without (?:an? )?(?:(?:formal|live|spoken|phone|video|job) )?interviews?|'
+    r'interview[ -]free|no hiring process)\b', re.I,
+)
+_IMMEDIATE_ACCESS_RE = re.compile(
+    r'\b(?:start|begin|access|accept|pick up)\s+(?:paid\s+|available\s+)?'
+    r'(?:tasks?|work(?:ing)?|jobs?|assignments?)\b'
+    r'[^.!?\n]{0,50}\b(?:now|today|immediately|instantly|right away|directly)\b', re.I,
+)
+_WAIT_FOR_SELECTION_RE = re.compile(
+    r'\b(?:wait(?:ing)? for (?:approval|acceptance|selection)|pending approval|'
+    r'(?:subject to|requires?|after) (?:manual |account |application )?approval|'
+    r'if (?:you are |you.re )?(?:selected|accepted|approved)|'
+    r'only (?:selected|approved|accepted) (?:applicants|workers)|'
+    r'(?:pass|complete|take) (?:an? |the )?(?:assessment|screening|qualification test)|'
+    r'waitlist|waiting list|approval (?:is )?required|must be approved|'
+    r'(?:assessment|screening|qualification test) (?:is |will be )?required|'
+    r'(?:subject to|after) (?:a |an |the )?(?:assessment|screening|qualification test)|'
+    r'after (?:being )?(?:selected|approved|accepted|passing (?:a |an |the )?(?:test|assessment|screening))|'
+    r'(?:cannot|can.t|not|unable to|never|do not|don.t)[^.!?\n]{0,60}'
+    r'(?:start|begin|access|accept|pick up)\s+(?:paid\s+)?(?:tasks?|work(?:ing)?|jobs?|assignments?))\b', re.I,
+)
 
 
 def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
@@ -51,6 +74,8 @@ def parse_reward(text: str) -> tuple[float | None, str, str, bool]:
             scale = (match.group('scale') or '').lower()
             if scale:
                 value *= 1000 if scale == 'k' else 1000000
+            if not math.isfinite(value):
+                return None, '', 'unknown', False
             unit = (match.group('prefix') or match.group('suffix') or match.group('dollar')).upper()
             if unit == '$':
                 unit = 'USD'
@@ -151,6 +176,8 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
     if opp.kind == 'job':
         from bs4 import BeautifulSoup
 
+        if opp.source == 'jobicy':
+            body = str(payload.get('jobDescription') or body)
         # Use the same HTML normalization as the feed hunters, including entities
         # and inline tags that split the low end of a pay range.
         body = BeautifulSoup(body, 'html.parser').get_text(' ', strip=True)
@@ -164,7 +191,7 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
         # Job feeds often publish pay in a separate structured field. Re-read
         # that source evidence here so normalization does not erase the rate
         # already found by the hunter, and prefer the low end of a stated range.
-        from earn_radar.hunters.remote_job_hunter import parse_hourly_usd, unsafe_hourly_terms
+        from earn_radar.hunters.remote_job_hunter import parse_hourly_usd, parse_jobicy_hourly_usd, unsafe_hourly_terms
 
         salary_fields = [
             str(payload.get(key) or '').strip()
@@ -172,10 +199,16 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
             if payload.get(key)
         ]
         hourly_text = ' '.join(salary_fields) if salary_fields else body
-        hourly_amount = parse_hourly_usd(hourly_text)
+        structured_jobicy_pay = result.source == 'jobicy' and any(
+            payload.get(key) is not None for key in ('salaryMin', 'salaryMax', 'salaryPeriod', 'salaryCurrency')
+        )
+        if structured_jobicy_pay:
+            hourly_amount = parse_jobicy_hourly_usd(payload, body)
+        else:
+            hourly_amount = parse_hourly_usd(hourly_text, explicit_currency=result.source == 'jobicy')
         pay_context = f'{text}\n{hourly_text}'
         unsafe_pay = bool(_UNCERTAIN.search(pay_context) or unsafe_hourly_terms(pay_context))
-        if not salary_fields and not re.search(r'\b(?:pay|paying|rate|salary|compensation|earn|hiring)\b', body, re.I):
+        if not structured_jobicy_pay and not salary_fields and not re.search(r'\b(?:pay|paying|rate|salary|compensation|earn|hiring)\b', body, re.I):
             hourly_amount = None
         if unsafe_pay:
             hourly_amount = None
@@ -225,17 +258,26 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
         str(payload.get('deadline')) if opp.source == 'superteam_earn' and payload.get('deadline')
         else _field(body, r'deadline|submissions close') or None
     )
+    if result.kind == 'job' and result.source == 'jobicy' and isinstance(expiry := payload.get('expiryDate'), str):
+        result.deadline = expiry or result.deadline
     # Negative assertions must be explicit; positive requirements take precedence.
-    result.requires_application = False if re.search(r'\b(?:no (?:application|CV|resume)(?: required)?(?![ \t]+fee)|no hiring process|start directly)\b', text, re.I) else None
-    result.requires_interview = False if re.search(r'\bno (?:live |spoken )?interviews?\b', text, re.I) else None
-    positive_text = re.sub(r'\bno (?:application|CV|resume|(?:live |spoken )?interviews?)(?: required)?\b', '', text, flags=re.I)
-    if re.search(r'\b(?:must apply|apply (?:first|now|here|with|for|before)|send (?:your |a )?(?:CV|resume)|(?:CV|resume|application) required)\b', positive_text, re.I):
+    self_service = bool(_IMMEDIATE_ACCESS_RE.search(text))
+    result.requires_application = False if self_service or re.search(r'\b(?:no (?:application|CV|resume)(?: required)?(?![ \t]+fee)|no hiring process|start directly)\b', text, re.I) else None
+    result.requires_interview = False if _NO_INTERVIEW_RE.search(text) else None
+    positive_text = _NO_INTERVIEW_RE.sub('', text)
+    positive_text = re.sub(r'\bno (?:application|CV|resume)(?: required)?\b', '', positive_text, flags=re.I)
+    if re.search(r'\b(?:must apply|apply (?:first|now|here|with|for|before|to|and)|send (?:your |a )?(?:CV|resume)|(?:CV|resume|application) required)\b', positive_text, re.I):
+        result.requires_application = True
+    if result.kind == 'job' and result.source == 'jobicy':
         result.requires_application = True
     if re.search(r'\binterviews?\b', positive_text, re.I):
         result.requires_interview = True
+    if _WAIT_FOR_SELECTION_RE.search(text):
+        result.requires_application = True
     no_fee = _NO_UPFRONT_RE.search(text)
     result.upfront_cost = False if no_fee else None
     fee_text = _NO_UPFRONT_RE.sub('', text)
+    fee_text = re.sub(r'\bno (?:training|equipment) fees?\b', '', fee_text, flags=re.I)
     fee_evidence = re.search(
         r'\b(?:deposit|entry fees?|registration fees?|paid API key|participation (?:costs?|fees?)|mandatory charge|costs? \$|'
         r'(?:must )?(?:purchase|buy) (?:API )?credits|(?:purchase|buy) (?:a )?(?:paid )?(?:API )?(?:subscription|access|service)|'
@@ -273,7 +315,7 @@ def extract_evidence(opp: Opportunity) -> Opportunity:
         result.upfront_cost = True
     if re.search(r'\bstaking (?:is )?required\b|\bsend\s+\$?\d', fee_text, re.I):
         result.upfront_cost = True
-    if re.search(r'\b(?:upfront|application|registration|entry) (?:fees?|costs?|payments?)\b|\bpay\b.{0,35}\bfee\b', fee_text, re.I):
+    if re.search(r'\b(?:upfront|application|registration|entry|activation|verification|onboarding) (?:fees?|costs?|payments?)\b|\b(?:training|equipment) fees?\b|\bpay\b.{0,35}\bfee\b', fee_text, re.I):
         result.upfront_cost = True
     payload_url = str(payload.get('html_url') or '').rstrip('/').lower()
     state = str(payload.get('state') or '').lower()
@@ -316,6 +358,8 @@ def qualify(
     except (ValueError, TypeError):
         payload = {}
     labels = payload.get('labels', []) if isinstance(payload, dict) else []
+    if not isinstance(labels, list):
+        labels = []
     labels = [str(label.get('name', '') if isinstance(label, dict) else label).strip().casefold() for label in labels]
     if 'paid' in labels:
         result.category = 'closed_or_expired'
@@ -325,13 +369,22 @@ def qualify(
         result.category = 'closed_or_expired'
         result.classification_reasons = ['Source closed or deadline expired']
         return result
-    if (opp.kind == 'job' and (opp.requires_application is not False or opp.requires_interview is not False)) or opp.requires_application is True or opp.requires_interview is True:
+    body = str(payload.get('body') or payload.get('description') or payload.get('text') or '') if isinstance(payload, dict) else ''
+    if opp.kind == 'job':
+        from bs4 import BeautifulSoup
+        body = BeautifulSoup(str(payload.get('jobDescription') or body), 'html.parser').get_text(' ', strip=True) if isinstance(payload, dict) else body
+    immediate_access = opp.kind != 'job' or bool(_IMMEDIATE_ACCESS_RE.search(body))
+    if not immediate_access or (opp.kind == 'job' and (opp.requires_application is not False or opp.requires_interview is not False)) or opp.requires_application is True or opp.requires_interview is True:
         result.category = 'hidden_application'
         result.classification_reasons = ['Recruitment/application/interview workflow']
+        if not immediate_access:
+            result.classification_reasons.append('Immediate task access unverified')
         if opp.upfront_cost is True:
             result.classification_reasons.append('Upfront cost or paid access mentioned')
         elif opp.upfront_cost is None:
             result.classification_reasons.append('Upfront cost unknown')
+        if opp.source == 'jobicy':
+            result.classification_reasons.append('Jobicy listing: verify location eligibility and permission to use AI')
         return result
     if opp.duplicate_of:
         reasons.append('Duplicate canonical issue')
@@ -395,8 +448,8 @@ def qualify(
         reasons.append('Currency missing or requires token verification')
     value = opp.hourly_usd if opp.payout_type == 'hourly' else opp.reward_usd
     threshold = filters.min_hourly_usd if opp.payout_type == 'hourly' else filters.min_bounty_usd
-    if value is None or value < threshold:
-        reasons.append('Missing payout or below minimum')
+    if value is None or not math.isfinite(value) or value <= 0 or value < threshold:
+        reasons.append('Missing, non-positive, or below minimum payout')
     if value is not None and (opp.reward_amount is None or (not token and opp.reward_amount != value)):
         reasons.append('Payout amount is inconsistent')
     body = str(payload.get('body') or payload.get('description') or '') if isinstance(payload, dict) else ''
@@ -407,7 +460,7 @@ def qualify(
     )
     substantive_scope = len(re.sub(r'\W', '', body_scope)) >= 30
     has_actionable_work = bool(re.search(
-        r'\b(?:add|build|change|create|debug|document|fix|implement|improve|investigate|migrate|port|remove|repair|resolve|support|test|update|write)\b',
+        r'\b(?:add|build|change|create|debug|design|document|edit|fix|implement|improve|investigate|migrate|port|remove|repair|resolve|support|test|transcribe|translate|update|write)\b',
         f'{opp.title} {body_scope}', re.I,
     ))
     haystack = f'{opp.title} {opp.language} {opp.repo_or_company} {body}'.lower()
@@ -416,7 +469,7 @@ def qualify(
         # An explicit task stack takes priority over incidental mentions of the
         # source implementation (e.g. porting Python code to Rust).
         haystack = re.split(r';|\.(?=\s|$)', explicit_stack, maxsplit=1)[0].lower()
-    positive_stack = False
+    positive_stack = not filters.target_stacks
     for stack in filters.target_stacks:
         stack = stack.strip().lower()
         if not stack:

@@ -51,18 +51,18 @@ def test_issuehunt_funding_pool_is_not_misreported_as_individual_payout():
         ))
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        hunter = IssueHuntHunter(limit=2, client=client)
+        hunter = IssueHuntHunter(limit=3, client=client)
         rows = hunter.fetch()
 
-    assert len(rows) == 2
-    assert {row.external_id for row in rows} == {'1001', '1005'}
+    assert len(rows) == 3
+    assert {row.external_id for row in rows} == {'1001', '1002', '1005'}
     assert all(row.source == 'github_bounty' and row.source_state == 'open' for row in rows)
-    assert {row.funding_pool_usd for row in rows} == {20, 30}
+    assert {row.funding_pool_usd for row in rows} == {0.99, 20, 30}
     assert all(row.reward_usd is None and not row.reward_confirmed for row in rows)
     qualified = [qualify(extract_evidence(row), FiltersConfig()) for row in rows]
     assert all(row.category == 'review_needed' for row in qualified)
     assert all('individual payout share' in ' '.join(row.classification_reasons) for row in qualified)
-    assert len([url for url in calls if 'api.github.com' in url]) == 3
+    assert len([url for url in calls if 'api.github.com' in url]) == 4
 
 
 def test_issuehunt_stops_verifying_after_github_rate_limit():

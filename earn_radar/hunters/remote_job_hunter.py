@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 
 import httpx
 from bs4 import BeautifulSoup
@@ -15,14 +17,37 @@ from earn_radar.hunters.base import BaseHunter, Opportunity
 logger = logging.getLogger(__name__)
 
 _HOURLY_RE = re.compile(
-    r"(?:\$\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?)|(?:USD|usd)\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?))\s*(?:/\s*hr|/h\b|/hour|per hour|an hour)",
+    r"(?:(?P<unit>\$|\bUSD)\s*(?P<prefix_amount>\d+(?:,\d{3})*(?:\.\d{1,2})?)|"
+    r"(?<![\w.,])(?P<suffix_amount>\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*USD\b)\s*"
+    r"(?:/\s*(?:hr|h|hour)|per hour|an hour)\b",
     re.I,
 )
 _HOURLY_RANGE_RE = re.compile(
     r"(?<![\w.,])(?P<unit>USD\s*|\$\s*)?(?P<low>\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?P<low_suffix>USD\s*)?(?:-|\u2013|\u2014|to)\s*"
-    r"(?P<upper_unit>USD\s*|\$\s*)?(?P<high>\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?P<suffix>USD\s*)?(?:/\s*hr\b|/h\b|/hour\b|per hour\b|an hour\b)",
+    r"(?P<upper_unit>USD\s*|\$\s*)?(?P<high>\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?P<suffix>USD\s*)?"
+    r"(?:/\s*(?:hr|h|hour)|per hour|an hour)\b",
     re.I,
 )
+_NON_HOURLY_PAY_RE = re.compile(
+    r'(?:(?:\bUSD|\$)\s*\d[\d,.]*|\b\d[\d,.]*\s*USD)\s*'
+    r'(?:/\s*|per\s+|a\s+|an\s+)(?:day|week|fortnight|month|year|annum)\b', re.I,
+)
+
+
+def parse_jobicy_hourly_usd(row: dict, description: str) -> float | None:
+    """Validate Jobicy's structured salary and return the USD hourly floor."""
+    if row.get('salaryPeriod') != 'hourly' or row.get('salaryCurrency') != 'USD':
+        return None
+    low, high = row.get('salaryMin'), row.get('salaryMax')
+    if type(low) not in (int, float) or not 0 < low <= sys.float_info.max:
+        return None
+    if high is not None and (type(high) not in (int, float) or not low <= high <= sys.float_info.max):
+        return None
+    if _NON_HOURLY_PAY_RE.search(description):
+        return None
+    if (_HOURLY_RE.search(description) or _HOURLY_RANGE_RE.search(description)) and parse_hourly_usd(description) != low:
+        return None
+    return float(low)
 
 
 def unsafe_hourly_terms(text: str) -> bool:
@@ -39,6 +64,7 @@ def unsafe_hourly_terms(text: str) -> bool:
         r'winners?|winning|only the best|only top|not guaranteed|no guaranteed|no payment (?:is )?guaranteed|'
         r'may receive|at our discretion|'
         r'AUD|CAD|EUR|GBP|NZD|HKD|SGD|INR|JPY|CNY|CHF|RUB|VND|USDC|USDT)\b|[€£¥]|'
+        r'\b(?:A|AU|C|CA|NZ|HK|S|SG|R)\$\s*\d|'
         r'\b(?:paid|payment|payout) in\s+(?!USD\b)\w+|'
         r'\bin\s+(?:ETH|BTC|SOL|BNB|XRP|TRX|DOGE|ADA|LINK|LTC|tokens|points|sats?)\b|'
         r'(?:^|[:\n])\s*-\s*(?:\$|USD)|(?<!\d)\.\d|\d[eE][+-]?\d', text, re.I
@@ -47,9 +73,10 @@ def unsafe_hourly_terms(text: str) -> bool:
     return False
 
 
-def parse_hourly_usd(text: str) -> float | None:
+def parse_hourly_usd(text: str, *, explicit_currency: bool = False) -> float | None:
     """Extract an explicit hourly USD rate, using the floor of stated ranges."""
     text = BeautifulSoup(text, 'html.parser').get_text(' ', strip=True).replace('\u2212', '-')
+    text = re.sub(r'\bUS\$\s*', 'USD ', text, flags=re.I)
     if not text or unsafe_hourly_terms(text):
         return None
     if re.search(r'\b(?:spend|spending|expenses?|cloud credits)\b|\bfor\s+(?:hosting|servers?|cloud|API|credits)\b', text, re.I):
@@ -58,15 +85,19 @@ def parse_hourly_usd(text: str) -> float | None:
     values = []
     if ranges:
         for match in ranges:
-            if not any(match.group(name) for name in ('unit', 'low_suffix', 'upper_unit', 'suffix')):
+            units = [match.group(name) for name in ('unit', 'low_suffix', 'upper_unit', 'suffix')]
+            if not any(units) or (explicit_currency and not any(unit and unit.strip().upper() == 'USD' for unit in units)):
                 return None
             low, high = (float(match.group(name).replace(',', '')) for name in ('low', 'high'))
-            if low <= 0 or high < low:
+            if low <= 0 or high < low or text[:match.start()].rstrip().endswith('-'):
                 return None
             values.append(low)
         text = _HOURLY_RANGE_RE.sub('', text)
-    for m in _HOURLY_RE.finditer(text):
-        raw = (m.group(1) or m.group(2) or "").replace(",", "")
+    for match in _HOURLY_RE.finditer(text):
+        has_explicit_currency = (match.group('unit') or 'USD').upper() == 'USD'
+        if (explicit_currency and not has_explicit_currency) or text[:match.start()].rstrip().endswith('-'):
+            return None
+        raw = (match.group('prefix_amount') or match.group('suffix_amount')).replace(',', '')
         if not raw:
             continue
         try:
@@ -87,7 +118,7 @@ def _clean_html(raw: str) -> str:
 
 
 class RemoteJobHunter(BaseHunter):
-    """Fetches remote/freelance jobs from RemoteOK, Remotive, We Work Remotely, and HN Hiring."""
+    """Fetch remote jobs and contracts from public job feeds."""
 
     source_name = "remote_job"
 
@@ -95,6 +126,12 @@ class RemoteJobHunter(BaseHunter):
     REMOTIVE_URL = "https://remotive.com/api/remote-jobs"
     WWR_RSS_URL = "https://weworkremotely.com/remote-jobs.rss"
     HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search_by_date"
+    JOBICY_URL = "https://jobicy.com/api/jobs"
+    LEVER_BOARDS = (
+        ("weloglobal", "https://api.lever.co/v0/postings/weloglobal", "https://jobs.lever.co/weloglobal/"),
+        ("lionbridge", "https://api.eu.lever.co/v0/postings/lionbridge", "https://jobs.eu.lever.co/lionbridge/"),
+        ("rws", "https://api.lever.co/v0/postings/rws", "https://jobs.lever.co/rws/"),
+    )
 
     def __init__(
         self,
@@ -129,6 +166,10 @@ class RemoteJobHunter(BaseHunter):
                     batch = self._fetch_wwr(client)
                 elif provider == "hn_hiring":
                     batch = self._fetch_hn_hiring(client)
+                elif provider == "jobicy":
+                    batch = self._fetch_jobicy(client)
+                elif provider == "lever":
+                    batch = self._fetch_lever(client)
                 else:
                     msg = f"Unknown remote job provider: {provider}"
                     logger.warning(msg)
@@ -140,6 +181,122 @@ class RemoteJobHunter(BaseHunter):
             if self._external_client is None:
                 client.close()
         return list(results.values())
+
+    def _fetch_jobicy(self, client: httpx.Client) -> list[Opportunity]:
+        """Discover across roles and locations; retain source eligibility for review."""
+        try:
+            response = client.get(self.JOBICY_URL, params={
+                'count': 100,
+            })
+            if response.status_code != 200:
+                self.errors.append(f'jobicy returned HTTP {response.status_code}')
+                return []
+            data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            self.errors.append(f'jobicy failed: {exc}')
+            return []
+
+        jobs = data.get('jobs') if isinstance(data, dict) and data.get('success') is True else None
+        if not isinstance(jobs, list):
+            self.errors.append('jobicy returned an invalid jobs response')
+            return []
+        items: dict[int, Opportunity] = {}
+        for row in jobs:
+            if not isinstance(row, dict):
+                continue
+            job_id, title, url = row.get('id'), row.get('jobTitle'), row.get('url')
+            if type(job_id) is not int or job_id <= 0 or job_id in items or not isinstance(title, str) or not title.strip():
+                continue
+            if not isinstance(url, str) or not re.fullmatch(r'https://jobicy\.com/jobs/[a-zA-Z0-9-]+/?', url):
+                continue
+            items[job_id] = Opportunity(
+                source='jobicy', external_id=str(job_id), kind='job', title=title.strip(), url=url,
+                repo_or_company=str(row.get('companyName') or ''), created_at=str(row.get('pubDate') or ''),
+                raw_json=json.dumps(row, ensure_ascii=False),
+            )
+            if len(items) >= self.limit_per_provider:
+                break
+        return list(items.values())
+
+    def _fetch_lever(self, client: httpx.Client) -> list[Opportunity]:
+        """Fetch remote listings across locations from public Lever APIs."""
+        items: list[Opportunity] = []
+        for site, api_url, hosted_url_prefix in self.LEVER_BOARDS:
+            try:
+                response = client.get(api_url, params={"mode": "json"})
+                if response.status_code != 200:
+                    self.errors.append(f"lever/{site} returned HTTP {response.status_code}")
+                    continue
+                data = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                self.errors.append(f"lever/{site} failed: {exc}")
+                continue
+
+            if not isinstance(data, list):
+                self.errors.append(f"lever/{site} returned an invalid postings response")
+                continue
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                posting_id = row.get("id")
+                title = str(row.get("text") or "").strip()
+                url = str(row.get("hostedUrl") or "").strip()
+                if not isinstance(posting_id, str) or not posting_id.strip() or not title:
+                    continue
+                if not re.fullmatch(re.escape(hosted_url_prefix) + r"[A-Za-z0-9-]+/?", url):
+                    continue
+
+                categories = row.get("categories")
+                if not isinstance(categories, dict):
+                    categories = {}
+                workplace = str(row.get("workplaceType") or categories.get("commitment") or "")
+                if not re.search(r"\bremote\b", workplace, re.I):
+                    continue
+
+                description_parts = []
+                for key in ("descriptionPlain", "openingPlain", "additionalPlain"):
+                    value = row.get(key)
+                    if isinstance(value, str) and value.strip():
+                        description_parts.append(value.strip())
+                if not description_parts:
+                    for key in ("description", "opening", "additional"):
+                        value = row.get(key)
+                        if isinstance(value, str) and value.strip():
+                            description_parts.append(_clean_html(value))
+                lists = row.get("lists")
+                if isinstance(lists, dict):
+                    lists = [lists]
+                for section in lists if isinstance(lists, list) else []:
+                    if not isinstance(section, dict):
+                        continue
+                    for key in ("text", "content"):
+                        value = section.get(key)
+                        if isinstance(value, str) and value.strip():
+                            description_parts.append(_clean_html(value))
+                description = "\n\n".join(part for part in description_parts if part)
+                normalized = {**row, "description": description, "state": "open"}
+                created_at = ""
+                raw_created_at = row.get("createdAt")
+                if type(raw_created_at) in (int, float) and raw_created_at > 0:
+                    try:
+                        created_at = datetime.fromtimestamp(raw_created_at / 1000, timezone.utc).isoformat()
+                    except (OverflowError, OSError, ValueError):
+                        pass
+                items.append(
+                    Opportunity(
+                        source="lever",
+                        external_id=f"{site}:{posting_id.strip()}",
+                        kind="job",
+                        title=title,
+                        url=url,
+                        repo_or_company=str(categories.get("department") or site),
+                        language=str(categories.get("team") or ""),
+                        hourly_usd=parse_hourly_usd(description),
+                        created_at=created_at,
+                        raw_json=json.dumps(normalized, ensure_ascii=False),
+                    )
+                )
+        return items
 
     def _fetch_remoteok(self, client: httpx.Client) -> list[Opportunity]:
         try:

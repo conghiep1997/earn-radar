@@ -58,6 +58,14 @@ jobs:
               print('No cached DB: starting a new scan history')
           PY
 
+      - name: Restore previous scan evidence
+        uses: actions/cache/restore@v4
+        with:
+          path: earn_radar.db.scan.json
+          key: scan-report-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            scan-report-v1-${{ github.ref_name }}-
+
       - name: Enable Telegram notifications
         run: |
           python - <<'PY'
@@ -87,3 +95,19 @@ jobs:
         with:
           path: earn_radar.db
           key: scan-db-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Persist scan evidence
+        if: ${{ steps.scan.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: earn_radar.db.scan.json
+          key: scan-report-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload scan evidence
+        if: ${{ steps.scan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: earn_radar.db.scan.json
+          if-no-files-found: error
+          retention-days: 7

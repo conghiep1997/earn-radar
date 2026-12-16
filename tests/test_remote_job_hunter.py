@@ -3,6 +3,7 @@
 import json
 
 import httpx
+import pytest
 
 from earn_radar.config import FiltersConfig
 from earn_radar.hunters.base import Opportunity
@@ -16,6 +17,77 @@ def test_parse_hourly_usd() -> None:
     assert parse_hourly_usd("Compensation: $14 - $20/hour") == 14.0
     assert parse_hourly_usd("$50–$75 per hour") == 50.0
     assert parse_hourly_usd("Competitive salary") is None
+
+
+def test_jobicy_discovers_all_roles_locations_and_employment_types_for_review() -> None:
+    listings = [
+        {"id": 1, "jobTitle": "Portuguese translator", "jobGeo": "Brazil", "jobType": ["Full-Time"]},
+        {"id": 2, "jobTitle": "Logo designer", "jobGeo": "Europe", "jobType": ["Contract"]},
+        {"id": 3, "jobTitle": "Fortran maintainer", "jobGeo": "Anywhere", "jobType": ["Part-Time"]},
+        {"id": 4, "jobTitle": "Assistant", "jobGeo": "", "jobType": []},
+    ]
+    listings = [{**row, "url": f"https://jobicy.com/jobs/{row['id']}",
+                 "jobDescription": "Pay USD 0.25/hour. Contact employer to apply."} for row in listings]
+
+    def handler(request):
+        assert request.url.path == "/api/jobs"
+        assert dict(request.url.params) == {"count": "100"}
+        return httpx.Response(200, json={"success": True, "jobs": listings})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hunter = RemoteJobHunter(providers=["jobicy"], limit_per_provider=10, client=client)
+        rows = hunter.fetch()
+
+    assert hunter.errors == []
+    assert [row.title for row in rows] == [row["jobTitle"] for row in listings]
+    assert [json.loads(row.raw_json)["jobGeo"] for row in rows] == ["Brazil", "Europe", "Anywhere", ""]
+    assert all(qualify(extract_evidence(row), FiltersConfig()).category != "action_now" for row in rows)
+
+
+def test_jobicy_still_validates_listing_identity_deduplicates_and_respects_limit() -> None:
+    row = {"id": 1, "jobTitle": "Writer", "url": "https://jobicy.com/jobs/1"}
+
+    def handler(request):
+        return httpx.Response(200, json={"success": True, "jobs": [
+            None, {**row, "id": True}, {**row, "url": "https://untrusted.example/jobs/1"},
+            row, row, {**row, "id": 2, "url": "https://jobicy.com/jobs/2"},
+            {**row, "id": 3, "url": "https://jobicy.com/jobs/3"},
+        ]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        rows = RemoteJobHunter(providers=["jobicy"], limit_per_provider=2, client=client).fetch()
+
+    assert [row.external_id for row in rows] == ["1", "2"]
+
+
+@pytest.mark.parametrize("legacy_dict", [False, True])
+@pytest.mark.parametrize("screening", ["An interview is required.", "Complete an assessment before starting."])
+def test_lever_preserves_pay_and_screening_in_list_sections(monkeypatch, legacy_dict, screening):
+    monkeypatch.setattr(RemoteJobHunter, "LEVER_BOARDS", (
+        ("example", "https://api.lever.co/v0/postings/example", "https://jobs.lever.co/example/"),
+    ))
+    section = {"text": "Compensation and process", "content": f"<ul><li>Pay USD 0.50/hour.</li><li>{screening}</li></ul>"}
+    row = {
+        "id": "listing-1", "text": "Translator", "hostedUrl": "https://jobs.lever.co/example/listing-1",
+        "workplaceType": "remote", "descriptionPlain": "Translate original materials. No upfront costs.",
+        "lists": section if legacy_dict else [None, "invalid", {"content": 12}, section],
+    }
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[row]))) as client:
+        [opportunity] = RemoteJobHunter(providers=["lever"], client=client).fetch()
+
+    description = json.loads(opportunity.raw_json)["description"]
+    assert "Compensation and process" in description
+    assert "Pay USD 0.50/hour." in description
+    assert screening in description
+    assert "<li>" not in description
+    extracted = extract_evidence(opportunity)
+    assert extracted.hourly_usd == 0.5
+    assert extracted.reward_confirmed is True
+    assert qualify(extracted, FiltersConfig()).category != "action_now"
+    if "interview" in screening:
+        assert extracted.requires_interview is True
+    else:
+        assert extracted.requires_application is True
 
 
 def test_remote_job_hunter_all_providers_mocked() -> None:
@@ -137,6 +209,53 @@ def test_annual_salary_does_not_become_hourly_from_description() -> None:
 
     assert extracted.hourly_usd is None
     assert extracted.reward_confirmed is False
+
+
+@pytest.mark.parametrize('pay', [
+    {'salaryPeriod': 'yearly'},
+    {'salaryCurrency': 'CAD'},
+    {'salaryMin': 0},
+    {'salaryMin': True},
+    {'salaryMin': '8'},
+    {'salaryMin': float('inf')},
+    {'salaryMax': 7},
+    {'jobDescription': 'Training rate $2/hour. Regular rate $8/hour.'},
+    {'jobDescription': 'Salary $8 per day.'},
+])
+def test_jobicy_rejects_invalid_or_non_usd_hourly_pay(pay) -> None:
+    opportunity = Opportunity(
+        source='jobicy', external_id='1', kind='job', title='Data entry in Excel',
+        url='https://jobicy.com/jobs/1', created_at='', raw_json=json.dumps({
+            'salaryCurrency': 'USD', 'salaryPeriod': 'hourly', 'salaryMin': 8, 'salaryMax': 12,
+            'description': 'Example rate: $99/hour. No application required. No interview.',
+            **pay,
+        }),
+    )
+
+    extracted = extract_evidence(opportunity)
+
+    assert extracted.hourly_usd is None
+    assert extracted.reward_confirmed is False
+    assert qualify(extracted, FiltersConfig()).category == 'hidden_application'
+
+
+@pytest.mark.parametrize(('description', 'rate'), [
+    ('Pay A$8/hr', None),
+    ('Pay $8/hr', None),
+    ('Pay USD 8–12/hr', 8),
+    ('Pay US$8/hr', 8),
+    ('Pay 8 USD/hour', 8),
+])
+def test_jobicy_text_only_pay_requires_explicit_usd(description, rate) -> None:
+    opportunity = Opportunity(
+        source='jobicy', external_id='1', kind='job', title='Data entry in Excel',
+        url='https://jobicy.com/jobs/1', created_at='', raw_json=json.dumps({'jobDescription': description}),
+    )
+
+    extracted = extract_evidence(opportunity)
+
+    assert extracted.hourly_usd == rate
+    assert extracted.reward_confirmed is (rate is not None)
 
 
 def test_possible_paid_task_access_is_preserved_on_hidden_job() -> None:

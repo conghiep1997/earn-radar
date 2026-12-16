@@ -149,7 +149,7 @@ def test_scan_list_prep_and_refresh_funding(tmp_path, monkeypatch, funded_task):
     configure()
 
     timeline.append({})
-    with pytest.raises(ValueError, match='pull request count unverified'):
+    with pytest.raises(ValueError, match='Task availability timeline is invalid'):
         prep_bounty(candidate, tmp_path / 'bad_timeline', clone=False, gitpay_allowed=True)
     timeline.clear()
 
@@ -259,7 +259,7 @@ def test_alert_recheck_stops_gitpay_batch_on_rate_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(GitpayHunter, 'fetch', lambda self: candidates)
     rechecks = []
 
-    def rate_limited(opp):
+    def rate_limited(opp, **kwargs):
         rechecks.append(opp.external_id)
         raise GitHubVerificationError('Unable to verify current Gitpay payout (Retry-After: 60)', status_code=429)
 

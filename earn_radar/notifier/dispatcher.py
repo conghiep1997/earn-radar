@@ -118,6 +118,7 @@ def _format_message(opp: Opportunity, filters: FiltersConfig | None = None) -> s
         "remotive": "Remotive",
         "weworkremotely": "We Work Remotely",
         "hn_hiring": "Hacker News Hiring",
+        "lever": "Lever job board",
     }.get(opp.source, opp.source.replace("_", " ").title())
     filters = filters or FiltersConfig()
     haystack = f"{opp.title} {opp.language} {opp.repo_or_company}".lower()

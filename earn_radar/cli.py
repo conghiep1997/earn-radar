@@ -32,7 +32,7 @@ from earn_radar.hunters.gitpay_hunter import GitpayHunter, stored_listing
 from earn_radar.notifier.dispatcher import Notifier
 from earn_radar.qualification import extract_evidence, qualify
 from earn_radar.token_market import verify_token_reward
-from earn_radar.scan_report import research_leads, write_scan_report
+from earn_radar.scan_report import hourly_job_leads, research_leads, write_scan_report
 
 app = typer.Typer(help="earn-radar: Find paid bounties and remote jobs.")
 console = Console()
@@ -111,7 +111,10 @@ def scan(
             limit_per_provider=cfg.sources.remote_job.limit_per_provider,
         )
         remote_items = rj.fetch()
-        for source, count in sorted(Counter(opp.source for opp in remote_items).items()):
+        remote_counts = Counter(opp.source for opp in remote_items)
+        if 'jobicy' in cfg.sources.remote_job.providers:
+            remote_counts.setdefault('jobicy', 0)
+        for source, count in sorted(remote_counts.items()):
             console.print(f"Discovered via {escape(source)}: {count}")
         fetched.extend(remote_items)
         errors.extend(rj.errors)
@@ -152,6 +155,30 @@ def scan(
             item[0].category == 'action_now', item[1], item[0].reward_usd or 0, item[0].raw_json,
         ))
         fetched.append(best)
+    # Check every preliminarily actionable issue, including previously notified
+    # records. A search result alone cannot establish an unclaimed task slot.
+    availability_verified_keys: set[tuple[str, str]] = set()
+    for index, opp in enumerate(fetched):
+        if opp.category != 'action_now' or not opp.url.startswith('https://github.com/'):
+            continue
+        try:
+            if stored_listing(opp) is not None and gitpay_rechecks_limited:
+                raise ValueError('Gitpay verification deferred after rate limit')
+            fetched[index] = qualify(verify_token_reward(
+                refresh_github_opportunity(opp, check_availability=True)
+            ), cfg.filters)
+            availability_verified_keys.add((fetched[index].source, fetched[index].external_id))
+        except ValueError as exc:
+            detail = str(exc)
+            if isinstance(exc, GitHubVerificationError) and exc.status_code is not None:
+                detail = f'HTTP {exc.status_code} · {detail}'
+                if stored_listing(opp) is not None and exc.status_code in {403, 429}:
+                    gitpay_rechecks_limited = True
+            errors.append(f'Xác minh task · {detail} · {opp.url}')
+            fetched[index] = opp.model_copy(update={
+                'category': 'review_needed', 'source_state': 'unknown', 'verified_at': None,
+                'classification_reasons': [str(exc)],
+            })
     _, _ = db.upsert_opportunities(fetched)
     db.requalify(
         cfg.filters, gitpay_allowed=gitpay_allowed,
@@ -171,8 +198,8 @@ def scan(
         try:
             if gitpay_backed and gitpay_rechecks_limited:
                 raise ValueError('Gitpay verification deferred after rate limit')
-            if opp.url.startswith("https://github.com/"):
-                opp = refresh_github_opportunity(opp)
+            if opp.url.startswith("https://github.com/") and (opp.source, opp.external_id) not in availability_verified_keys:
+                opp = refresh_github_opportunity(opp, check_availability=True)
             opp = qualify(verify_token_reward(opp), cfg.filters)
         except ValueError as exc:
             detail = str(exc)
@@ -210,9 +237,18 @@ def scan(
     if report_path is None:
         report_path = Path(str(db_path or cfg.database.path) + '.scan.json')
     if isinstance(report_path, Path):
-        report = write_scan_report(report_path, current_candidates, devpool_leads=devpool_leads)
+        report = write_scan_report(
+            report_path, current_candidates, devpool_leads=devpool_leads,
+            enabled_sources=[name for name, source in cfg.sources.model_dump().items() if source['enabled']],
+            source_errors=errors,
+        )
         leads = research_leads(report['candidates'])
+        job_leads = hourly_job_leads(current_candidates, cfg.filters)
         console.print(f"Evidence report: {escape(str(report_path))} | New/changed: {report['new_or_changed']} | Unchanged: {report['unchanged']}")
+        console.print(f"Hourly job leads for manual review: {len(job_leads)}")
+        for opp in job_leads[:10]:
+            console.print(f"  ${opp.hourly_usd:.2f}/hr · {escape(opp.title)} · {escape(opp.category)}")
+            console.print(f"    Verify: {escape('; '.join(opp.classification_reasons))} · {escape(opp.url)}")
         console.print(f"Paid research leads (verification required): {len(leads)}")
         for row in leads[:10]:
             price = f" · {escape(row['advertised_price'])}" if 'advertised_price' in row else ''
@@ -306,9 +342,9 @@ def list_opportunities(
     for opp in rows:
         gitpay_listing = stored_listing(opp)
         rate = (
-            f"${opp.reward_usd:.0f}"
+            f"${opp.reward_usd:g}"
             if opp.reward_usd is not None
-            else (f"${opp.hourly_usd:.0f}/hr" if opp.hourly_usd is not None else "-")
+            else (f"${opp.hourly_usd:g}/hr" if opp.hourly_usd is not None else "-")
         )
         try:
             raw_payload = json.loads(opp.raw_json)

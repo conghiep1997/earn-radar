@@ -54,7 +54,7 @@ def test_devpool_uses_current_terms_and_keeps_price_for_review(tmp_path):
     assert write_scan_report(report_path, [], devpool_leads=leads)['unchanged'] == 1
 
 
-def test_devpool_excludes_unavailable_and_mismatched_issues():
+def test_devpool_excludes_unavailable_but_accepts_small_rewards_and_all_technologies():
     issues = {
         1: issue(assignees=[{'login': 'worker'}]),
         2: issue(labels=[{'name': 'Price: 0.5 USD'}]),
@@ -73,7 +73,9 @@ def test_devpool_excludes_unavailable_and_mismatched_issues():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         hunter = DevPoolHunter(filters=FiltersConfig(), limit=len(issues), client=client)
-        assert hunter.fetch() == []
+        leads = hunter.fetch()
+    assert {lead.url.rsplit('/', 1)[-1] for lead in leads} == {'2', '5'}
+    assert next(lead for lead in leads if lead.url.endswith('/2')).price_label == 'Price: 0.5 USD'
 
 
 def test_devpool_keeps_partial_results_and_stops_on_github_rate_limit():
@@ -120,7 +122,7 @@ def test_devpool_filters_stack_and_scope_before_applying_fetch_limit():
         ))
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        hunter = DevPoolHunter(filters=FiltersConfig(), limit=1, client=client)
+        hunter = DevPoolHunter(filters=FiltersConfig(target_stacks=['python']), limit=1, client=client)
         leads = hunter.fetch()
 
     assert calls == ['/repos/example/tools/issues/2']

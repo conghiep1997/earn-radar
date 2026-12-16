@@ -13,7 +13,7 @@ from earn_radar.qualification import extract_evidence, qualify
 
 def listing(pay, *, kind='job', fees='No upfront costs.', salary=None):
     url = 'https://github.com/example/python/issues/1'
-    body = f'{pay}\nDeliverable: Fix Python\nAcceptance: Tests pass\nSubmission: PR\nNo application. No interview.\n{fees}'
+    body = f'{pay}\nDeliverable: Fix Python\nAcceptance: Tests pass\nSubmission: PR\nNo application. No interview. Start tasks immediately.\n{fees}'
     payload = {'state': 'open', 'html_url': url, 'body': body}
     if salary is not None:
         payload['salary'] = salary
@@ -84,6 +84,14 @@ def test_no_guaranteed_payment_is_not_a_fee_waiver():
     assert result.category != 'action_now'
 
 
+@pytest.mark.parametrize('fees', ['No training fees.', 'No equipment fees.'])
+def test_waiver_of_a_specific_fee_does_not_prove_all_upfront_costs_are_waived(fees):
+    result = qualify(extract_evidence(listing('Reward: $20', kind='bounty', fees=fees)), FiltersConfig())
+
+    assert result.upfront_cost is None
+    assert result.category == 'review_needed'
+
+
 def test_unguaranteed_bounty_is_blocked_even_with_explicit_fee_waiver():
     result = qualify(extract_evidence(listing('Reward: $20\nNo payment is guaranteed.', kind='bounty')), FiltersConfig())
     assert result.reward_confirmed is False
@@ -94,11 +102,18 @@ def test_unguaranteed_bounty_is_blocked_even_with_explicit_fee_waiver():
     '<p>Rate: $4 &ndash; $40/hour</p>',
     '<p>Rate: <b>$4</b> - <b>$40/hour</b></p>',
     '<p>Rate: <b>$4 - $40</b>/hour</p>',
+    'Rate: 4 - 40 USD/ hour',
+    'Rate: 4 - USD 40/ hour',
 ])
-def test_html_keeps_below_threshold_hourly_floor(markup):
-    result = qualify(extract_evidence(listing(markup)), FiltersConfig())
+@pytest.mark.parametrize(('minimum', 'expected'), [(0, 'action_now'), (5, 'review_needed')])
+def test_html_preserves_hourly_floor_and_only_applies_explicit_minimum(markup, minimum, expected):
+    result = qualify(extract_evidence(listing(markup)), FiltersConfig(min_hourly_usd=minimum))
     assert result.hourly_usd == 4
-    assert result.category != 'action_now'
+    assert result.category == expected
+
+
+def test_negative_amount_with_usd_suffix_is_not_hourly_pay():
+    assert parse_hourly_usd('Rate: -8 USD/hour') is None
 
 
 def test_confirmed_hourly_range_still_qualifies():
@@ -112,10 +127,11 @@ def test_usd_marker_after_lower_range_amount_keeps_floor():
 
 
 @pytest.mark.parametrize('salary', ['$4 &ndash; $40/hour', 'Rate: $4−$20/hour'])
-def test_encoded_or_unicode_salary_preserves_floor(salary):
-    result = qualify(extract_evidence(listing('', salary=salary)), FiltersConfig())
+@pytest.mark.parametrize(('minimum', 'expected'), [(0, 'action_now'), (5, 'review_needed')])
+def test_encoded_or_unicode_salary_preserves_floor(salary, minimum, expected):
+    result = qualify(extract_evidence(listing('', salary=salary)), FiltersConfig(min_hourly_usd=minimum))
     assert result.hourly_usd == 4
-    assert result.category != 'action_now'
+    assert result.category == expected
 
 
 def test_hosting_expense_is_not_worker_compensation():

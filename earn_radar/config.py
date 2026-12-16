@@ -15,9 +15,10 @@ class DatabaseConfig(BaseModel):
 
 
 class FiltersConfig(BaseModel):
-    target_stacks: list[str] = Field(default_factory=lambda: ["python", "nodejs", "sql", "docker"])
-    min_hourly_usd: float = Field(default=5.0, ge=5.0)
-    min_bounty_usd: float = Field(default=1.0, ge=1.0)
+    # An empty list accepts every skill area, including non-technical work.
+    target_stacks: list[str] = Field(default_factory=list)
+    min_hourly_usd: float = Field(default=0.0, ge=0.0)
+    min_bounty_usd: float = Field(default=0.0, ge=0.0)
 
 
 class GitHubBountySourceConfig(BaseModel):
@@ -31,7 +32,7 @@ class GitHubBountySourceConfig(BaseModel):
 class RemoteJobSourceConfig(BaseModel):
     enabled: bool = True
     providers: list[str] = Field(
-        default_factory=lambda: ["remoteok", "remotive", "weworkremotely", "hn_hiring"]
+        default_factory=lambda: ["remoteok", "weworkremotely", "hn_hiring"]
     )
     limit_per_provider: int = Field(default=20, ge=1, le=100)
 
