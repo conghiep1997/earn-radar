@@ -2,45 +2,10 @@ database:
   path: "earn_radar.db"
 
 filters:
-  target_stacks:
-    - full stack
-    - full-stack
-    - fullstack
-    - frontend
-    - front-end
-    - backend
-    - back-end
-    - web development
-    - python
-    - javascript
-    - nodejs
-    - node.js
-    - react
-    - next.js
-    - nextjs
-    - vue
-    - nuxt
-    - angular
-    - svelte
-    - html
-    - css
-    - express
-    - nestjs
-    - django
-    - flask
-    - php
-    - laravel
-    - sql
-    - postgresql
-    - mysql
-    - mongodb
-    - docker
-    - automation
-    - n8n
-    - fastapi
-    - typescript
-  min_hourly_usd: 5.0
-  min_bounty_usd: 1.0
+  # No technology/skill restriction. Empty means all work areas.
+  target_stacks: []
+  min_hourly_usd: 0.0
+  min_bounty_usd: 0.0
 
 sources:
   devpool:
@@ -58,15 +23,17 @@ sources:
     per_page: 50
     max_pages: 2
     queries:
-      - 'bounty in:title language:Python no:assignee -linked:pr'
-      - 'bounty in:title language:TypeScript no:assignee -linked:pr'
-      - 'bounty in:title language:JavaScript no:assignee -linked:pr'
-      - 'bounty python in:title,body no:assignee -linked:pr'
-      - 'bounty typescript in:title,body no:assignee -linked:pr'
-      - 'bounty n8n in:title,body no:assignee -linked:pr'
-      - 'bounty USD in:title,body language:TypeScript no:assignee -linked:pr'
-      - 'bounty USDC in:title,body language:TypeScript no:assignee -linked:pr'
-      - 'bounty USDT in:title,body language:Python no:assignee -linked:pr'
+      - 'bounty in:title no:assignee'
+      - 'bounty USD in:title,body no:assignee'
+      - 'bounty USDC in:title,body no:assignee'
+      - 'bounty USDT in:title,body no:assignee'
+      - '"algora.io" in:body no:assignee'
+      - '"opire.dev" in:body no:assignee'
+      - '"gitpay.me" in:body no:assignee'
+      - 'bounty documentation in:title,body no:assignee'
+      - 'bounty translation in:title,body no:assignee'
+      - 'bounty design in:title,body no:assignee'
+      - '"paid task" in:title,body no:assignee'
   opire_board:
     enabled: true
     limit: 20
@@ -77,12 +44,14 @@ sources:
     enabled: true
     limit: 20
   remote_job:
-    enabled: false
+    enabled: true
+    # Remotive recommends at most 4 requests per day; this app scans every 10 minutes.
     providers:
       - remoteok
-      - remotive
       - weworkremotely
       - hn_hiring
+      - jobicy
+      - lever
     limit_per_provider: 20
 
 notifier:

@@ -10,11 +10,22 @@ from earn_radar.config import load_config
 
 def test_load_config_defaults_when_missing(tmp_path: Path) -> None:
     cfg = load_config(tmp_path / "nonexistent.yaml")
-    assert cfg.filters.min_hourly_usd == 5.0
-    assert cfg.filters.min_bounty_usd == 1.0
+    assert cfg.filters.min_hourly_usd == 0.0
+    assert cfg.filters.min_bounty_usd == 0.0
+    assert cfg.filters.target_stacks == []
     assert cfg.sources.opire_board.enabled is False
     assert cfg.sources.issuehunt.enabled is False
     assert cfg.sources.superteam_earn.enabled is False
+    assert 'remotive' not in cfg.sources.remote_job.providers
+
+
+def test_default_remote_job_providers_avoid_remotive_on_fast_scan_schedule() -> None:
+    cfg = load_config(Path(__file__).parents[1] / 'config.yaml', require_exists=True)
+    assert cfg.sources.remote_job.enabled is True
+    assert cfg.sources.remote_job.providers == ['remoteok', 'weworkremotely', 'hn_hiring', 'jobicy', 'lever']
+    assert cfg.filters.target_stacks == []
+    assert all('language:' not in query and '-linked:pr' not in query
+               for query in cfg.sources.github_bounty.queries)
 
 
 def test_load_config_require_exists_raises(tmp_path: Path) -> None:

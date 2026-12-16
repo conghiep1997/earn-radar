@@ -82,7 +82,7 @@ class DevPoolHunter:
         if len(prices) != 1:
             return None
         match = _PRICE.fullmatch(prices[0])
-        if match and Decimal(match[1]) >= Decimal(str(self.filters.min_bounty_usd)):
+        if match and Decimal(match[1]) > 0 and Decimal(match[1]) >= Decimal(str(self.filters.min_bounty_usd)):
             return prices[0]
         return None
 

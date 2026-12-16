@@ -139,7 +139,7 @@ def test_telegram_message_is_scannable_and_shows_matching_stack() -> None:
     opportunity.language = "bounty, good first issue, python"
     opportunity.repo_or_company = "org/repo"
 
-    message = _format_message(opportunity)
+    message = _format_message(opportunity, FiltersConfig(target_stacks=['python']))
 
     assert message.startswith("🎯 Bounty · GitHub\nHigh bounty 1 Python")
     assert "💵 Pay: $25 USD" in message
@@ -325,7 +325,7 @@ def test_notifier_tracks_notified_ids_on_partial_failure(monkeypatch) -> None:
     {"requires_application": True},
     {"requires_interview": True},
     {"reward_confirmed": False},
-    {"reward_amount": 0.99, "reward_usd": 0.99},
+    {"reward_amount": 0, "reward_usd": 0},
     {"currency": "POINTS"},
     {"source_state": "closed"},
     {"verified_at": "2000-01-01T00:00:00Z"},

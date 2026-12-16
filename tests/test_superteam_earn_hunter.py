@@ -6,7 +6,7 @@ from earn_radar.hunters.superteam_earn_hunter import SuperteamEarnHunter
 from earn_radar.qualification import extract_evidence, qualify
 
 
-def test_superteam_reads_only_open_dev_bounties_and_keeps_pools_unconfirmed():
+def test_superteam_reads_open_bounties_without_category_filter_and_keeps_pools_unconfirmed():
     calls = []
     listing = {
         "id": "listing-1", "slug": "python-tool", "type": "bounty",
@@ -25,7 +25,7 @@ def test_superteam_reads_only_open_dev_bounties_and_keeps_pools_unconfirmed():
         calls.append(str(request.url))
         if request.url.path.endswith("/api/listings"):
             assert request.url.params["status"] == "open"
-            assert request.url.params["category"] == "Development"
+            assert "category" not in request.url.params
             return httpx.Response(200, json=[listing, {**listing, "id": "closed", "slug": "closed", "type": "project"}])
         return httpx.Response(200, json=detail)
 
@@ -57,6 +57,33 @@ def test_superteam_discards_expired_and_non_open_listings():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         assert SuperteamEarnHunter(client=client).fetch() == []
+
+
+@pytest.mark.parametrize("skill", ["Writing", "Design", "Translation", "Community"])
+def test_superteam_discovers_non_development_work_with_eligibility_intact(skill):
+    listing = {
+        "id": skill, "slug": skill.lower(), "type": "bounty", "title": f"{skill} task",
+        "rewardAmount": 0.50, "token": "USDC", "deadline": "2099-01-01T00:00:00Z",
+    }
+    detail = {
+        **listing, "status": "OPEN", "isPublished": True, "isPrivate": False,
+        "isWinnersAnnounced": False, "description": "Submit original work. No upfront costs.",
+        "skills": [{"skills": skill}], "eligibility": ["English fluency required"],
+    }
+
+    def handler(request):
+        if request.url.path.endswith("/api/listings"):
+            assert dict(request.url.params) == {"status": "open"}
+            return httpx.Response(200, json=[listing])
+        return httpx.Response(200, json=detail)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        rows = SuperteamEarnHunter(client=client).fetch()
+
+    assert len(rows) == 1
+    assert rows[0].language == skill
+    assert "English fluency required" in rows[0].raw_json
+    assert qualify(extract_evidence(rows[0]), FiltersConfig()).category != "action_now"
 
 
 @pytest.mark.parametrize("amount", [None, "Infinity"])

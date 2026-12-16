@@ -15,9 +15,9 @@
 - Never commit `.env`, `*.db`, API tokens, or private keys.
 
 ## 3. Qualification & Filtering (`earn-radar`)
-- Only alert on opportunities with **confirmed** `reward_usd` (`>= $1`) or `hourly_usd` (`>= $5/hr`), matching `target_stacks`, and **no** upfront deposit/entry fee. Do not use priority scores for qualification, ordering, or notifications.
+- Search all technologies and skill areas, including non-programming work. `target_stacks: []` means unrestricted. Only alert on opportunities with **confirmed positive** `reward_usd` or `hourly_usd`, **no** upfront deposit/entry fee, no interview and a verified path to start now. Self-service registration/submission is allowed; waiting for hiring approval is not immediate work. Do not apply a fixed minimum pay target; the user accepts suitable paid work at any positive rate. Do not use priority scores for qualification, ordering, or notifications.
 - Verify GitHub issues are still `OPEN` before prepping or coding.
-- Token bounties are allowed only with independently verified asset identity, fresh USD conversion >= $1, verified liquidity and no upfront spending. Missing evidence stays review_needed.
+- Token bounties are allowed only with independently verified asset identity, a fresh positive USD conversion, verified liquidity and no upfront spending. Missing evidence stays review_needed.
 
 ## 4. Vision & UI Tasks
 - Use a vision-optimized model (e.g. Terra / Pro-vision) whenever verifying UI, screenshots, or visual layouts.

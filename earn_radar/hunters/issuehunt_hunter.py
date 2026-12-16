@@ -28,11 +28,11 @@ class IssueHuntHunter(BaseHunter):
     def __init__(
         self,
         limit: int = 20,
-        min_bounty_usd: float = 1.0,
+        min_bounty_usd: float = 0.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.limit = max(1, min(limit, 100))
-        self.min_bounty_usd = max(1.0, min_bounty_usd)
+        self.min_bounty_usd = max(0.0, min_bounty_usd)
         self._external_client = client
         self.errors: list[str] = []
 
@@ -56,7 +56,7 @@ class IssueHuntHunter(BaseHunter):
             amount = Decimal(amount_match.group(1).replace(",", ""))
         except InvalidOperation:
             return None
-        if not amount.is_finite() or amount < Decimal(str(self.min_bounty_usd)):
+        if not amount.is_finite() or amount <= 0 or amount < Decimal(str(self.min_bounty_usd)):
             return None
         match = _ISSUE_PATH.fullmatch(issue_link["href"])
         assert match is not None

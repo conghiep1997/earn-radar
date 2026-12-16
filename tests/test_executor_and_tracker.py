@@ -40,7 +40,7 @@ def test_prep_bounty_and_draft_proposal(tmp_path: Path, monkeypatch) -> None:
     opp.source_state = "open"
     opp.verified_at = datetime.now(timezone.utc).isoformat()
     refreshed = []
-    def refresh(item):
+    def refresh(item, **kwargs):
         refreshed.append(item.url)
         return item
     monkeypatch.setattr("earn_radar.executor.bounty_prep.refresh_github_opportunity", refresh)

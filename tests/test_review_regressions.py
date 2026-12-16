@@ -21,9 +21,10 @@ def test_valid_payment(body):
 
 @pytest.mark.parametrize(('stack', 'reward', 'expected'), [
     ('full-stack', '1', 'action_now'), ('Next.js', '1', 'action_now'), ('Node.js', '1', 'action_now'),
-    ('React', '0.99', 'review_needed'), ('Fortran', '1', 'review_needed'),
+    ('React', '0.99', 'action_now'), ('Fortran', '1', 'action_now'),
+    ('Translation', '0.01', 'action_now'), ('Graphic design', '0.5', 'action_now'),
 ])
-def test_configured_full_stack_bounty_gate(stack, reward, expected):
+def test_configured_bounty_has_no_skill_or_positive_pay_restriction(stack, reward, expected):
     now = datetime.now(timezone.utc).isoformat()
     url = 'https://github.com/example/app/issues/1'
     body = f'Tech stack: {stack}\nReward: ${reward}\nNo upfront costs.\nFix the export flow and add a regression test.'
@@ -111,7 +112,7 @@ def test_raw_github_issues_do_not_promote_conflicting_or_blocked_tasks(title, bo
         raw_json=json.dumps({"state": "open", "html_url": url, "body": body}),
         verified_at=datetime.now(timezone.utc).isoformat())
 
-    result = qualify(extract_evidence(opp), FiltersConfig())
+    result = qualify(extract_evidence(opp), FiltersConfig(target_stacks=['python', 'nodejs', 'sql', 'docker']))
 
     assert result.category == "review_needed"
 

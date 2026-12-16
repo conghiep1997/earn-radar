@@ -35,7 +35,7 @@ def prep_bounty(
         raise ValueError("Only task bounties can be prepared")
     if stored_listing(opp) is not None and not gitpay_allowed:
         raise ValueError('Gitpay is disabled or payout setup is unverified in the current configuration')
-    opp = qualify(verify_token_reward(refresh_github_opportunity(opp)), filters or FiltersConfig())
+    opp = qualify(verify_token_reward(refresh_github_opportunity(opp, check_availability=True)), filters or FiltersConfig())
     if opp.category != "action_now":
         raise ValueError("; ".join(opp.classification_reasons) or "Opportunity is not actionable")
     raw_id = str(opp.id if opp.id is not None else opp.external_id)
@@ -67,7 +67,7 @@ def prep_bounty(
         clone_status = f"Repo already exists at `{repo_dir}`"
 
     plan_path = ws_dir / "ACTION_PLAN.md"
-    reward_str = f"${opp.reward_usd:.0f}" if opp.reward_usd is not None else "Unspecified"
+    reward_str = f"${opp.reward_usd:g}" if opp.reward_usd is not None else "Unspecified"
     if opp.payout_type == 'token':
         reward_str = f'{opp.reward_amount:g} {opp.currency} (~${opp.reward_usd:.2f} USD at {opp.token_price_checked_at})'
     gitpay = stored_listing(opp)

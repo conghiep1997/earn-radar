@@ -20,7 +20,7 @@ from earn_radar.qualification import extract_evidence, parse_reward
 logger = logging.getLogger(__name__)
 
 _SOURCE_URL_RE = re.compile(
-    r"(?:Source URL|Original|Enlace|原始链接)[^\n]*?(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+)",
+    r"(?:Source URL|Original|Enlace|原始链接)[^\n]*?(?:\n[ \t]*)?(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+)",
     re.I,
 )
 
@@ -352,6 +352,7 @@ def verification_summary(exc: ValueError) -> str:
 
 def refresh_github_opportunity(
     opp: Opportunity, client: httpx.Client | None = None, *, gitpay_listing: dict | None = None,
+    check_availability: bool = False,
 ) -> Opportunity:
     """Fetch the canonical issue and replace all stale qualification evidence.
 
@@ -401,6 +402,36 @@ def refresh_github_opportunity(
             owner, repo, number = canonical.groups()
         raw_payload = dict(payload)
         raw_payload.pop('gitpay', None)
+        if check_availability and payload['state'] == 'open':
+            if payload.get('locked') is True:
+                raise GitHubVerificationError('Locked issue needs availability verification')
+            timeline = connection.get(
+                f'https://api.github.com/repos/{owner}/{repo}/issues/{number}/timeline',
+                headers=headers, params={'per_page': 100}, follow_redirects=False,
+            )
+            timeline.raise_for_status()
+            events = timeline.json()
+            if not isinstance(events, list) or 'next' in timeline.links:
+                raise GitHubVerificationError('Task availability needs complete timeline verification')
+            for event in events:
+                if not isinstance(event, dict) or not isinstance(event.get('event'), str):
+                    raise GitHubVerificationError('Task availability timeline is invalid')
+                if event['event'] == 'commented' and re.search(
+                    r'(?im)^\s*/(?:claim|start)(?:\s|$)', str(event.get('body') or ''),
+                ):
+                    raise GitHubVerificationError('Task claim needs current availability verification')
+                if event['event'] == 'connected':
+                    raise GitHubVerificationError('Linked submission needs current scope verification')
+                if event['event'] != 'cross-referenced':
+                    continue
+                source = event.get('source')
+                issue = source.get('issue') if isinstance(source, dict) else None
+                if not isinstance(issue, dict) or issue.get('state') not in {'open', 'closed'}:
+                    raise GitHubVerificationError('Related submission state is unverified')
+                if 'pull_request' in issue and issue['state'] == 'open':
+                    raise GitHubVerificationError(
+                        f"Open related pull request needs scope comparison: {issue.get('html_url', '')}"
+                    )
         if payload['state'] == 'open':
             from earn_radar.hunters.gitpay_hunter import read_listing, stored_listing
 

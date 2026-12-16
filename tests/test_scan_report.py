@@ -1,7 +1,8 @@
 import json
 
+from earn_radar.config import FiltersConfig
 from earn_radar.hunters.base import Opportunity
-from earn_radar.scan_report import research_leads, write_scan_report
+from earn_radar.scan_report import hourly_job_leads, research_leads, write_scan_report
 
 
 def test_report_preserves_rejections_and_compares_changes(tmp_path):
@@ -56,3 +57,38 @@ def test_display_deduplicates_github_and_devpool_review_leads():
     assert research_leads([github, devpool]) == [github]
     ready = {**github, 'category': 'action_now', 'research_lead': False}
     assert research_leads([devpool, ready]) == []
+
+
+def test_hourly_job_leads_only_include_unresolved_jobs_at_the_configured_floor():
+    def job(title, *, rate=25, confirmed=True, cost=None, category='hidden_application'):
+        return Opportunity(
+            source='weworkremotely', external_id=title, kind='job', title=title,
+            url=f'https://example.com/{title.replace(" ", "-")}', repo_or_company='Example',
+            created_at='', hourly_usd=rate, reward_amount=rate, currency='USD',
+            payout_type='hourly', reward_confirmed=confirmed, upfront_cost=cost,
+            category=category, raw_json='{}',
+        )
+
+    candidates = [
+        job('Python contractor', cost=None),
+        job('Python writer', cost=True),
+        job('Python marketer', confirmed=False),
+        job('Python analyst', rate=4.99),
+        job('Unrelated designer'),
+        job('Closed Python role', category='closed_or_expired'),
+        job('Nonfinite Python role', rate=float('inf')),
+    ]
+    leads = hourly_job_leads(candidates, FiltersConfig(target_stacks=['python'], min_hourly_usd=5))
+    assert leads == [candidates[0], candidates[4]]
+
+
+def test_scan_report_legacy_rows_remain_unchanged_after_kind_field_addition(tmp_path):
+    path = tmp_path / 'scan.json'
+    opp = Opportunity(source='remoteok', external_id='1', kind='job', title='Python role',
+                      url='https://example.com/jobs/1', created_at='', hourly_usd=25,
+                      reward_amount=25, currency='USD', payout_type='hourly', reward_confirmed=True)
+    first = write_scan_report(path, [opp])
+    rows = first['candidates']
+    rows[0].pop('kind', None)
+    path.write_text(json.dumps(first), encoding='utf-8')
+    assert write_scan_report(path, [opp])['unchanged'] == 1

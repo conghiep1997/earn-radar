@@ -1,4 +1,4 @@
-"""Discover public Superteam Earn development bounties for manual review."""
+"""Discover public Superteam Earn bounties across skill areas for review."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class SuperteamEarnHunter(BaseHunter):
         client = self._external_client or httpx.Client(timeout=20, follow_redirects=True)
         try:
             try:
-                response = client.get(LISTINGS_URL, params={"status": "open", "category": "Development"})
+                response = client.get(LISTINGS_URL, params={"status": "open"})
                 response.raise_for_status()
                 listings = response.json()
                 if not isinstance(listings, list):
